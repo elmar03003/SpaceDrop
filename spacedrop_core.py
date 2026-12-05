@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""SpaceDrop 1.0 - Drag & Drop macOS converter for Perplexity Spaces."""
+import os, sys, re, io, csv, json, stat, time, zlib, gzip, bz2, lzma, shutil, signal
+import hashlib, tarfile, zipfile, tempfile, subprocess, unicodedata
+from html.parser import HTMLParser
+from pathlib import Path, PurePosixPath
+from collections import defaultdict
+from datetime import datetime
+
+VERSION = "1.0.0"
+APP_NAME = "SpaceDrop"
+OUTPUT_SUFFIX = "_Space"
+FILE_TIMEOUT = 240
+PDF_TIMEOUT = 900
+MAX_ARCHIVE_DEPTH = 4
+MAX_ARCHIVE_FILES = 3000
+MAX_ARCHIVE_BYTES = 1_500_000_000
+MAX_MD_BYTES = 650_000
+MAX_CONVERT_BYTES = 100_000_000
+MAX_XLSX_ROWS = 2000
+MAX_EMBEDDED_OCR = 25
+MAX_IMAGE_COPIES = 200
+OCR_LANGS = ["de-DE", "en-US"]
+OCR_DPI = 220
+
+try: import pymupdf
+except Exception: pymupdf = None
+try: from ocrmac import ocrmac
+except Exception: ocrmac = None
+try: from docx import Document as DocxDocument
+except Exception: DocxDocument = None
+try: from pptx import Presentation
+except Exception: Presentation = None
+try: import openpyxl
+except Exception: openpyxl = None
+try: from PIL import Image
+except Exception: Image = None
+
+IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".heic", ".heif", ".gif", ".ico"}
+VISION_DIRECT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".heif", ".gif", ".bmp"}
+CODE_LANG = {
+    ".html": "html", ".htm": "html", ".xhtml": "html", ".svg": "xml",
+    ".css": "css", ".scss": "scss", ".sass": "sass", ".less": "less",
+    ".js": "javascript", ".mjs": "javascript", ".jsx": "jsx", ".ts": "typescript", ".tsx": "tsx",
+    ".py": "python", ".java": "java", ".c": "c", ".cpp": "cpp", ".h": "c", ".cs": "csharp",
+    ".php": "php", ".rb": "ruby", ".go": "go", ".rs": "rust", ".swift": "swift", ".kt": "kotlin",
+    ".sh": "bash", ".zsh": "bash", ".sql": "sql", ".json": "json", ".xml": "xml",
+    ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".ini": "ini", ".tex": "latex",
+}
+PLAIN_TEXT_EXTS = {".txt", ".md", ".markdown", ".log", ".cfg", ".conf", ".rst", ".srt", ".vtt", ".ics"}
+FONT_EXTS = {".woff", ".woff2", ".ttf", ".otf", ".eot"}
+JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini", ".localized"}
+JUNK_DIRS = {"__MACOSX", ".git", "__pycache__", "node_modules", ".venv", "venv", ".idea", ".vscode", ".Trash"}
+
+
+class ConversionError(Exception):
+    pass
+
+
+def sha256_of(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def clean_name(name: str) -> str:
+    s = unicodedata.normalize("NFC", name)
+    for a, b in [("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss"), ("Ä", "Ae"), ("Ö", "Oe"), ("Ü", "Ue")]:
+        s = s.replace(a, b)
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+    s = re.sub(r"[^\w\-.]+", "_", s).strip("_")
+    return re.sub(r"_+", "_", s)[:90] or "Datei"
+
+
+def is_junk(name: str, parts=()) -> bool:
+    return name in JUNK_NAMES or name.startswith("._") or any(p in JUNK_DIRS for p in parts)
+
+
+def is_archive(path: Path) -> bool:
+    return path.name.lower().endswith((".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar", ".zip", ".gz", ".bz2", ".xz"))
+
+
+def md_table(rows) -> str:
+    clean = [[str("" if c is None else c).strip().replace("\n", " ").replace("|", "\\|") for c in r] for r in rows if r and any(str(c or "").strip() for c in r)]
+    if not clean:
+        return ""
+    w = max(len(r) for r in clean)
+    clean = [r + [""] * (w - len(r)) for r in clean]
+    return "\n".join(["| " + " | ".join(clean[0]) + " |", "| " + " | ".join(["---"] * w) + " |"] + ["| " + " | ".join(r) + " |" for r in clean[1:]])
+
+
+def read_text(path: Path) -> str:
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+class _HTMLText(HTMLParser):
+    SKIP = {"script", "style", "noscript", "template"}
+    BLOCK = {"p", "div", "section", "article", "header", "footer", "nav", "main", "ul", "ol", "table", "tr", "br", "blockquote", "pre"}
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.skip = [], 0
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP: self.skip += 1
+        elif re.fullmatch(r"h[1-6]", tag): self.out.append("\n\n" + "#" * int(tag[1]) + " ")
+        elif tag == "title": self.out.append("\n# ")
+        elif tag == "li": self.out.append("\n- ")
+        elif tag in {"td", "th"}: self.out.append(" | ")
+        elif tag in self.BLOCK: self.out.append("\n")
+    def handle_endtag(self, tag):
+        if tag in self.SKIP: self.skip = max(0, self.skip - 1)
+        elif re.fullmatch(r"h[1-6]", tag) or tag == "title": self.out.append("\n")
+    def handle_data(self, data):
+        if not self.skip: self.out.append(data)
+
+
+def html_to_text(html: str) -> str:
+    p = _HTMLText()
+    try: p.feed(html)
+    except Exception: pass
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in "".join(p.out).splitlines()]
+    out, blank = [], 0
+    for ln in lines:
+        if ln: out.append(ln); blank = 0
+        elif blank == 0 and out: out.append(""); blank = 1
+    return "\n".join(out).strip()
+
+
+def ocr_available() -> bool:
+    return ocrmac is not None and sys.platform == "darwin"
+
+
+def ocr_image(img_path: str, layout: bool = False) -> str:
+    if not ocr_available():
+        return ""
+    ann = ocrmac.OCR(img_path, recognition_level="accurate", language_preference=OCR_LANGS).recognize()
+    if layout:
+        try:
+            items = [(a[0], a[2]) for a in ann if a and a[0] and a[0].strip()]
+            items.sort(key=lambda it: -(it[1][1] + it[1][3] / 2))
+            rows = []
+            for t, b in items:
+                cy = b[1] + b[3] / 2
+                if rows and abs(rows[-1]["cy"] - cy) < max(rows[-1]["h"], b[3]) * 0.6:
+                    rows[-1]["items"].append((b[0], t))
+                    rows[-1]["h"] = max(rows[-1]["h"], b[3])
+                else:
+                    rows.append({"cy": cy, "h": b[3], "items": [(b[0], t)]})
+            return "\n".join("  |  ".join(t for _, t in sorted(r["items"])) for r in rows).strip()
+        except Exception:
+            pass
+    return "\n".join(item[0] for item in ann if item and item[0]).strip()
+
+
+def ocr_path(path: Path, layout: bool = False) -> str:
+    if not ocr_available():
+        return ""
+    tmp = None
+    try:
+        if path.suffix.lower() in VISION_DIRECT:
+            return ocr_image(str(path), layout)
+        if Image is not None:
+            tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False).name
+            with Image.open(path) as im:
+                im.convert("RGB").save(tmp)
+            return ocr_image(tmp, layout)
+        return ""
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def describe_and_copy_image(path: Path, ctx: dict):
+    text = ocr_path(path, layout=True) if ocr_available() else ""
+    lines = []
+    if Image is not None:
+        try:
+            with Image.open(path) as im:
+                w, h = im.size
+                lines.append(f"- Format: {(im.format or path.suffix.lstrip('.')).upper()}, {w} x {h} px, {path.stat().st_size // 1024} KB")
+        except Exception:
+            pass
+    copy_name = None
+    if ctx.get("image_dir") and len(ctx["img_hash"]) < MAX_IMAGE_COPIES:
+        dig = sha256_of(path)
+        if dig in ctx["img_hash"]:
+            copy_name = ctx["img_hash"][dig]
+        else:
+            d = Path(ctx["image_dir"])
+            d.mkdir(parents=True, exist_ok=True)
+            stem = clean_name(str(Path(ctx["rel"]).with_suffix("")).replace(os.sep, "_"))[:80]
+            ext = ".png" if path.suffix.lower() == ".png" else ".jpg"
+            copy_name = stem + ext
+            n = 2
+            existing = {v.lower() for v in ctx["img_hash"].values()}
+            while copy_name.lower() in existing:
+                copy_name = f"{stem}_{n}{ext}"
+                n += 1
+            try:
+                if Image is not None:
+                    with Image.open(path) as im:
+                        if max(im.size) > 1800:
+                            im.thumbnail((1800, 1800))
+                        im.convert("RGBA" if ext == ".png" else "RGB").save(d / copy_name)
+                else:
+                    shutil.copy2(path, d / copy_name)
+                ctx["img_hash"][dig] = copy_name
+            except Exception:
+                copy_name = None
+    if copy_name:
+        ctx["images"].append((str(ctx["rel"]), copy_name))
+    parts = ["**Bildbeschreibung:**", "\n".join(lines) or "- (Bilddatei)"]
+    if len(text) >= 8:
+        parts += ["", "**Text im Bild (OCR):**", "```", text, "```"]
+    if copy_name:
+        parts += ["", f"**Bilddatei:** `Bilder/{copy_name}`"]
+    return "\n".join(parts), f"OK (Bild{' + OCR' if len(text) >= 8 else ''})", "ok"
+
+
+def ordered_blocks(page) -> str:
+    blocks = []
+    for b in page.get_text("dict", sort=False).get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        lines = ["".join(s.get("text", "") for s in ln.get("spans", [])) for ln in b.get("lines", [])]
+        t = "\n".join(lines).strip()
+        if t:
+            blocks.append((tuple(b["bbox"]), t))
+    w, h = page.rect.width, page.rect.height
+    body = [b for b in blocks if b[0][1] > h * 0.15 and b[0][3] < h * 0.92]
+    left = [b for b in body if b[0][2] < w * 0.49]
+    right = [b for b in body if b[0][0] > w * 0.51]
+    crossing = [b for b in body if b not in left and b not in right]
+    if len(left) >= 2 and len(right) >= 2 and not crossing:
+        header = [b for b in blocks if b not in body and b[0][1] <= h * 0.15]
+        footer = [b for b in blocks if b not in body and b not in header]
+        ordered = sorted(header, key=lambda b: (b[0][1], b[0][0])) + sorted(left, key=lambda b: (b[0][1], b[0][0])) + sorted(right, key=lambda b: (b[0][1], b[0][0])) + sorted(footer, key=lambda b: (b[0][1], b[0][0]))
+    else:
+        ordered = sorted(blocks, key=lambda b: (round(b[0][1], 1), b[0][0]))
+    return "\n\n".join(t for _, t in ordered)
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^0-9a-z]+", "", s.lower().replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss"))
+
+
+def ocr_extras(plain: str, ocr_text: str) -> str:
+    import difflib
+    base_lines = [b for b in (_norm(l) for l in plain.splitlines()) if b]
+    base_all = "".join(base_lines)
+    out = []
+    for ln in ocr_text.splitlines():
+        n = _norm(ln)
+        if len(n) < 4 or n in base_all:
+            continue
+        if any(abs(len(b) - len(n)) <= max(3, len(n) // 4) and difflib.SequenceMatcher(None, n, b).ratio() > 0.85 for b in base_lines):
+            continue
+        out.append(ln.rstrip())
+    return "\n".join(out)
+
+
+def process_pdf(path: Path):
+    if pymupdf is None:
+        return None, "FEHLER (PyMuPDF nicht installiert)", "error"
+    parts, ocr_pages, table_pages, empty = [], 0, 0, 0
+    with pymupdf.open(path) as doc:
+        if doc.needs_pass:
+            return None, "FEHLER (PDF passwortgeschuetzt)", "error"
+        n = len(doc)
+        for i, page in enumerate(doc, 1):
+            plain = page.get_text("text").strip()
+            text = ordered_blocks(page) if plain else ""
+            broken = len(plain) < 40 or (plain.count("\ufffd") / max(1, len(plain))) > 0.015
+            has_img = any(img[2] >= 150 and img[3] >= 80 for img in page.get_images(full=True))
+            mode = "Text"
+            if (broken or has_img) and ocr_available():
+                tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False).name
+                try:
+                    page.get_pixmap(dpi=OCR_DPI).save(tmp)
+                    ocr_txt = ocr_image(tmp)
+                finally:
+                    if os.path.exists(tmp): os.unlink(tmp)
+                ocr_pages += 1
+                if broken:
+                    text, mode = ocr_txt, "OCR"
+                else:
+                    ex = ocr_extras(plain, ocr_txt)
+                    if ex:
+                        text = (text + "\n\n*Zusaetzlich in Bildern erkannt (OCR):*\n" + ex).strip()
+                        mode = "Text + Bild-OCR"
+            tables = ""
+            try:
+                tbls = [md_table(t.extract()) for t in page.find_tables().tables if len(t.extract()) >= 2]
+                tbls = [t for t in tbls if t]
+                if tbls:
+                    table_pages += 1
+                    tables = "\n\n**Tabelle(n):**\n\n" + "\n\n".join(tbls)
+            except Exception:
+                pass
+            if not text.strip():
+                empty += 1
+            parts.append(f"## Seite {i} ({mode})\n\n{text.strip() or '*(kein Text erkannt)*'}{tables}")
+    bits = [f"{n} S."] + ([f"{ocr_pages} OCR"] if ocr_pages else []) + ([f"{table_pages} Tabellenseiten"] if table_pages else [])
+    cat = "hint" if empty == n else "ok"
+    return "\n\n".join(parts), "OK (PDF, " + ", ".join(bits) + ")", cat
+
+
+def fig_strings(data: bytes):
+    if not data.startswith(b"fig-"):
+        return []
+    chunks, o = [], 12
+    while o + 4 <= len(data):
+        size = int.from_bytes(data[o:o + 4], "little")
+        chunk = data[o + 4:o + 4 + size]
+        o += 4 + size
+        if not chunk: break
+        for fn in (lambda c: zlib.decompress(c, -15), lambda c: zlib.decompress(c), lambda c: __import__("zstandard").ZstdDecompressor().decompress(c, max_output_size=300_000_000)):
+            try: chunks.append(fn(chunk)); break
+            except Exception: continue
+    if len(chunks) < 2:
+        return []
+    text = chunks[1].decode("utf-8", errors="ignore")
+    found, seen = [], set()
+    for s in re.findall(r"[^\x00-\x1f\x7f-\x9f]{3,200}", text):
+        s = s.strip()
+        if s in seen or not re.search(r"[A-Za-zÄÖÜäöüß]", s) or re.fullmatch(r"[0-9a-fA-F:\-]{8,}", s) or "\ufffd" in s or s.startswith("/lk-") or re.search(r"[0-9a-fA-F]{24,}", s):
+            continue
+        if sum(ch.isalnum() or ch.isspace() or ch in ".,:;!?-_()'\"/&%+#@" for ch in s) / len(s) < 0.85:
+            continue
+        words3 = re.findall(r"[A-Za-zÄÖÜäöüß]{3,}", s)
+        ok_s = " " in s and len(words3) >= 2 and sum(ch.isalpha() or ch.isspace() for ch in s) >= 0.8 * len(s)
+        ok_n = len(s) <= 60 and re.fullmatch(r"[A-Z][a-z]{2,}(?:(?:\s*[/\-]\s*|\s+)[A-Za-z0-9]+)*[.?!:]*", s) is not None
+        if ok_s or ok_n:
+            seen.add(s); found.append(s)
+    return found
+
+
+def process_fig(path: Path, ctx: dict):
+    parts, count = [], 0
+    with zipfile.ZipFile(path) as zf:
+        names = zf.namelist()
+        if "canvas.fig" in names:
+            strings = fig_strings(zf.read("canvas.fig"))
+            if strings:
+                count = len(strings)
+                parts.append("## Texte & Ebenen\n\n" + "\n".join(f"- {s}" for s in strings[:400]))
+        tmpd = Path(tempfile.mkdtemp(prefix="sd_fig_"))
+        try:
+            for i, n in enumerate([x for x in names if x.startswith("images/") and not x.endswith("/")][:MAX_EMBEDDED_OCR], 1):
+                p = tmpd / f"i{i}"
+                p.write_bytes(zf.read(n))
+                txt = ocr_path(p)
+                if len(txt) >= 10:
+                    parts.append(f"**Bild {i} (OCR):**\n{txt}")
+        finally:
+            shutil.rmtree(tmpd, ignore_errors=True)
+    return "\n\n".join(parts) or None, f"OK (Figma, {count} Texte)", "ok" if count else "hint"
+
+
+def process_docx(path: Path):
+    if DocxDocument is None: return None, "FEHLER (python-docx fehlt)", "error"
+    doc = DocxDocument(str(path))
+    out = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+    for i, t in enumerate(doc.tables, 1):
+        tbl = md_table([[c.text for c in r.cells] for r in t.rows])
+        if tbl: out.append(f"**Tabelle {i}:**\n\n{tbl}")
+    return "\n\n".join(out), "OK (Word)", "ok"
+
+
+def process_pptx(path: Path):
+    if Presentation is None: return None, "FEHLER (python-pptx fehlt)", "error"
+    prs = Presentation(str(path))
+    slides = []
+    for i, s in enumerate(prs.slides, 1):
+        items = [sh.text_frame.text.strip() for sh in s.shapes if sh.has_text_frame and sh.text_frame.text.strip()]
+        slides.append(f"## Folie {i}\n\n" + ("\n\n".join(items) or "*(kein Text)*"))
+    return "\n\n".join(slides), f"OK (PowerPoint, {len(slides)} Folien)", "ok"
+
+
+def process_xlsx(path: Path):
+    if openpyxl is None: return None, "FEHLER (openpyxl fehlt)", "error"
+    wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
+    out = []
+    for name in wb.sheetnames:
+        rows = [list(r) for _, r in zip(range(MAX_XLSX_ROWS), wb[name].iter_rows(values_only=True)) if any(str(v or "").strip() for v in r)]
+        if rows: out.append(f"## {name}\n\n{md_table(rows)}")
+    wb.close()
+    return "\n\n".join(out), f"OK (Excel, {len(out)} Blaetter)", "ok"
+
+
+def process_csv(path: Path):
+    raw = read_text(path)
+    try: dialect = csv.Sniffer().sniff(raw[:4000], delimiters=",;\t|")
+    except Exception: dialect = csv.excel
+    rows = list(csv.reader(io.StringIO(raw), dialect))[:MAX_XLSX_ROWS]
+    return md_table(rows), f"OK (CSV, {len(rows)} Zeilen)", "ok"
+
+
+def process_ipynb(path: Path):
+    nb = json.loads(read_text(path))
+    lang = nb.get("metadata", {}).get("kernelspec", {}).get("language") or "python"
+    out = []
+    for c in nb.get("cells", []):
+        src = "".join(c.get("source", [])).strip()
+        if not src: continue
+        out.append(src if c.get("cell_type") == "markdown" else f"```{lang}\n{src}\n```")
+    return "\n\n".join(out), f"OK (Notebook, {len(out)} Zellen)", "ok"
+
+
+def extract_archive_safe(path: Path, dest: Path, budget: int):
+    dest.mkdir(parents=True, exist_ok=True)
+    members, total = [], 0
+    def copy_member(name: str, stream):
+        nonlocal total
+        rel = PurePosixPath(name.replace("\\", "/"))
+        if not rel.parts or is_junk(rel.name, rel.parts): return
+        if rel.is_absolute() or ".." in rel.parts or ":" in rel.parts[0]: return
+        if len(members) >= MAX_ARCHIVE_FILES: raise ValueError("Archiv-Dateilimit")
+        out = dest / f"{len(members) + 1:05d}_{clean_name(rel.name)}"
+        with open(out, "xb") as f:
+            while True:
+                b = stream.read(1024 * 1024)
+                if not b: break
+                total += len(b)
+                if total > budget: raise ValueError("Archiv-Groessenlimit")
+                f.write(b)
+        members.append({"name": name, "file": str(out)})
+    try:
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as z:
+                for m in z.infolist():
+                    if m.is_dir() or stat.S_ISLNK(m.external_attr >> 16): continue
+                    with z.open(m) as f: copy_member(m.filename, f)
+        elif path.name.lower().endswith((".gz", ".bz2", ".xz")) and not path.name.lower().endswith((".tar.gz", ".tar.bz2", ".tar.xz")):
+            op = gzip.open if path.suffix.lower() == ".gz" else bz2.open if path.suffix.lower() == ".bz2" else lzma.open
+            with op(path, "rb") as f: copy_member(path.stem, f)
+        else:
+            with tarfile.open(path, "r:*") as z:
+                for m in z:
+                    if not m.isfile(): continue
+                    with z.extractfile(m) as f: copy_member(m.name, f)
+        return {"ok": True, "members": members, "expanded_bytes": total}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "members": members, "expanded_bytes": total}
+
+
+def worker_convert(req: dict) -> dict:
+    p = Path(req["path"])
+    ext = p.suffix.lower()
+    if p.stat().st_size > MAX_CONVERT_BYTES:
+        return {"cat": "hint", "status": "Zu gross (>100 MB) - Original beigelegt", "keep_original": True, "has_text": False}
+    ctx = {"images": [], "image_dir": req["image_dir"], "rel": req["rel"], "img_hash": req.get("img_hash", {})}
+    content, status, cat, keep = None, "", "ok", False
+    if ext == ".pdf": content, status, cat = process_pdf(p)
+    elif ext in {".docx", ".dotx", ".docm"}: content, status, cat = process_docx(p)
+    elif ext in {".pptx", ".potx", ".ppsx"}: content, status, cat = process_pptx(p)
+    elif ext in {".xlsx", ".xlsm"}: content, status, cat = process_xlsx(p)
+    elif ext in {".csv", ".tsv"}: content, status, cat = process_csv(p)
+    elif ext == ".ipynb": content, status, cat = process_ipynb(p)
+    elif ext == ".fig" and zipfile.is_zipfile(p): content, status, cat = process_fig(p, ctx); keep = True
+    elif ext in IMG_EXTS: content, status, cat = describe_and_copy_image(p, ctx)
+    elif ext in CODE_LANG or ext in PLAIN_TEXT_EXTS:
+        text = read_text(p)
+        if re.search(r"<title>[^<]*eCampus", text, re.I):
+            content, status, cat, keep = "*(Hinweis: Gespeicherte eCampus-Webseite statt Code. Original in `Originale/`.)*\n\n" + html_to_text(text), "eCampus-Webseite statt Code", "hint", True
+        elif not text.strip():
+            content, status, cat = "*(Leere Datei)*", "Leere Datei", "hint"
+        else:
+            fence = "`" * max(3, max([len(m.group()) + 1 for m in re.finditer(r"`+", text)] or [3]))
+            lang = CODE_LANG.get(ext, "")
+            content, status, cat = (f"{fence}{lang}\n{text}\n{fence}" if lang else text), f"OK ({'Code: ' + lang if lang else 'Text'})", "ok"
+    elif ext in FONT_EXTS:
+        status, cat, keep = f"Schriftart (`{ext}`) - Original beigelegt", "skip", True
+    else:
+        status, cat, keep = f"Nicht konvertierbar (`{ext or 'Binaer'}`) - Original beigelegt", "skip", True
+    if content is None or cat == "error":
+        keep = True
+    if content:
+        Path(req["text_out"]).write_text(content, encoding="utf-8")
+    return {"cat": cat, "status": status, "keep_original": keep, "has_text": bool(content), "img_hash": ctx["img_hash"], "images": ctx["images"]}
+
+
+def run_worker(req: dict, tmp_dir: Path, timeout: int) -> dict:
+    inp, out = tmp_dir / "req.json", tmp_dir / "res.json"
+    inp.write_text(json.dumps(req, ensure_ascii=False), encoding="utf-8")
+    proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker", str(inp), str(out)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        _, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try: os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        proc.wait()
+        return {"cat": "hint", "status": f"Zeitlimit ({timeout} s) - Original beigelegt", "keep_original": True, "has_text": False}
+    if proc.returncode != 0 or not out.exists():
+        msg = (err.decode("utf-8", errors="replace").strip().splitlines() or ["Worker-Fehler"])[-1][:140]
+        return {"cat": "error", "status": f"Fehler ({msg}) - Original beigelegt", "keep_original": True, "has_text": False}
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def copy_original_verified(src: Path, rel: Path, orig_dir: Path, used: set):
+    orig_dir.mkdir(parents=True, exist_ok=True)
+    stem, ext = clean_name(rel.stem), rel.suffix
+    name, n = f"{stem}{ext}", 2
+    while name.lower() in used:
+        name, n = f"{stem}_{n}{ext}", n + 1
+    used.add(name.lower())
+    dst = orig_dir / name
+    try:
+        expected = sha256_of(src)
+        shutil.copy2(src, dst)
+        if sha256_of(dst) != expected:
+            dst.unlink(missing_ok=True)
+            return name, False
+        return name, True
+    except OSError:
+        dst.unlink(missing_ok=True)
+        return name, False
+
+
+def pick_output_dir(target: Path):
+    base = target.stem if target.is_file() else target.name
+    clean = clean_name(base) + OUTPUT_SUFFIX
+    cand = target.parent / clean
+    try:
+        if cand.exists():
+            marker = cand / "00_UEBERSICHT.md"
+            if marker.exists() and "generator: SpaceDrop" in marker.read_text(encoding="utf-8", errors="ignore")[:300]:
+                shutil.rmtree(cand)
+            else:
+                n = 2
+                while (target.parent / f"{clean}_{n}").exists(): n += 1
+                cand = target.parent / f"{clean}_{n}"
+        cand.mkdir(parents=True, exist_ok=True)
+        return cand, False
+    except OSError:
+        fb = Path.home() / "Documents" / "SpaceDrop_Exporte" / clean
+        shutil.rmtree(fb, ignore_errors=True)
+        fb.mkdir(parents=True, exist_ok=True)
+        return fb, True
+
+
+def split_chunks(text: str, limit: int = MAX_MD_BYTES):
+    if len(text.encode("utf-8")) <= limit: return [text]
+    parts, cur, size = [], [], 0
+    for para in text.split("\n\n"):
+        b = len(para.encode("utf-8")) + 2
+        if size + b > limit and cur:
+            parts.append("\n\n".join(cur)); cur, size = [], 0
+        cur.append(para); size += b
+    if cur: parts.append("\n\n".join(cur))
+    return parts
+
+
+def validate_target(target: Path) -> Path:
+    if not target.exists(): raise ConversionError(f"Nicht gefunden: {target}")
+    resolved = target.resolve()
+    if resolved in {Path("/"), Path("/Users"), Path.home().resolve(), Path("/System"), Path("/Library"), Path("/Applications")}:
+        raise ConversionError("Bitte einen konkreten Kursordner waehlen.")
+    if resolved.suffix.lower() == ".app": raise ConversionError("Programme (.app) koennen nicht konvertiert werden.")
+    if resolved.name.endswith(OUTPUT_SUFFIX) and (resolved / "00_UEBERSICHT.md").exists():
+        raise ConversionError("Das ist bereits ein SpaceDrop-Ergebnisordner.")
+    return resolved
+
+
+def collect_files(target: Path):
+    if target.is_file(): return target.parent, [target]
+    files = []
+    for root, dirs, names in os.walk(target):
+        dirs[:] = sorted(d for d in dirs if not is_junk(d))
+        for n in sorted(names, key=lambda x: (re.sub(r"\s*\(\d+\)(?=\.[^.]+$|$)", "", x).lower(), len(x), x.lower())):
+            if not is_junk(n):
+                p = Path(root) / n
+                if p.is_file() and not p.is_symlink(): files.append(p)
+    return target, files
+
+
+def convert_target(target_path, progress_cb=None) -> dict:
+    target = validate_target(Path(target_path).expanduser())
+    counts = {"ok": 0, "hint": 0, "skip": 0, "error": 0, "total": 0}
+    def emit(msg="", cur=0, tot=0, current=""):
+        ev = {"msg": msg, "cur": cur, "tot": tot, "counts": dict(counts), "current": current}
+        if progress_cb: progress_cb(ev)
+        elif msg: print(msg, flush=True)
+
+    input_dir, raw_files = collect_files(target)
+    if not raw_files: raise ConversionError("Keine Dateien im Ordner gefunden.")
+    output_dir, fallback_used = pick_output_dir(target)
+    image_dir, orig_dir = output_dir / "Bilder", output_dir / "Originale"
+    emit(f"Quelle: {target}", 0, len(raw_files))
+    emit(f"Ziel:   {output_dir}", 0, len(raw_files))
+
+    workdir = Path(tempfile.mkdtemp(prefix="spacedrop_work_"))
+    try:
+        items, seen_arch, dups, bad_arch, expanded, aidx = [], {}, [], [], [0], [0]
+        def handle(fp: Path, rel: Path, group, depth: int):
+            if is_archive(fp) and depth < MAX_ARCHIVE_DEPTH:
+                if group is None:
+                    try: dig = sha256_of(fp)
+                    except OSError as e: bad_arch.append((fp, rel, f"Lesefehler: {e}")); return
+                    if dig in seen_arch: dups.append((str(rel), f"Duplikat von `{seen_arch[dig]}`")); counts["skip"] += 1; return
+                    seen_arch[dig] = str(rel)
+                aidx[0] += 1
+                res = extract_archive_safe(fp, workdir / f"a{aidx[0]}", MAX_ARCHIVE_BYTES - expanded[0])
+                expanded[0] += res.get("expanded_bytes", 0)
+                if res["ok"]:
+                    emit(f"Entpackt: {rel} ({len(res['members'])} Dateien)")
+                    cg = group or (rel.parts[0] if len(rel.parts) > 1 else rel.stem)
+                    for m in res["members"]: handle(Path(m["file"]), rel / m["name"], cg, depth + 1)
+                    return
+                bad_arch.append((fp, rel, res.get("error", "Archiv nicht entpackbar"))); return
+            items.append((fp, rel, group))
+        for fp in raw_files: handle(fp, fp.relative_to(input_dir), None, 0)
+
+        used_orig, originals, rows = set(), [], {"ok": [], "hint": [], "skip": [], "error": []}
+        for r, why in dups: rows["skip"].append(f"| `{r}` | - | {why} |")
+        for fp, rel, err in bad_arch:
+            oname, okc = copy_original_verified(fp, rel, orig_dir, used_orig)
+            if okc: originals.append((str(rel), oname)); counts["hint"] += 1; rows["hint"].append(f"| `{rel}` | `Originale/{oname}` | {err} - Original beigelegt |")
+            else: counts["error"] += 1; rows["error"].append(f"| `{rel}` | - | {err} (Originalkopie fehlgeschlagen) |")
+
+        tot = len(items)
+        counts["total"] = tot + len(bad_arch) + len(dups)
+        groups, img_hash, images_kept, seen_grp = defaultdict(list), {}, [], {}
+        for idx, (fp, rel, group) in enumerate(items, 1):
+            emit("", idx - 1, tot, str(rel))
+            gname = group or (rel.parts[0] if len(rel.parts) > 1 else rel.stem)
+            try: dig = sha256_of(fp)
+            except OSError as e: counts["error"] += 1; rows["error"].append(f"| `{rel}` | - | Lesefehler: {e} |"); continue
+            if (gname, dig) in seen_grp:
+                counts["skip"] += 1; rows["skip"].append(f"| `{rel}` | - | Identisch mit `{seen_grp[(gname, dig)]}` |"); continue
+            seen_grp[(gname, dig)] = str(rel)
+            wdir = workdir / f"w{idx}"; wdir.mkdir()
+            txt_out = wdir / "out.md"
+            res = run_worker({"path": str(fp), "rel": str(rel), "image_dir": str(image_dir), "text_out": str(txt_out), "img_hash": img_hash}, wdir, PDF_TIMEOUT if fp.suffix.lower() == ".pdf" else FILE_TIMEOUT)
+            img_hash.update(res.get("img_hash", {})); images_kept.extend(res.get("images", []))
+            orig_note, orig_target = "", "-"
+            if res.get("keep_original"):
+                oname, okc = copy_original_verified(fp, rel, orig_dir, used_orig)
+                if okc: originals.append((str(rel), oname)); orig_target = f"`Originale/{oname}`"; orig_note = f" (Original: `Originale/{oname}`)"
+                else: res["cat"] = "error"; orig_note = " (FEHLER: Originalkopie fehlgeschlagen)"
+            cat, st = res.get("cat", "ok"), res.get("status", "OK")
+            counts[cat if cat in counts else "ok"] += 1
+            if res.get("has_text") and txt_out.exists():
+                groups[gname].append((str(rel), st + orig_note, cat, f"# {rel}\n*Status: {st}{orig_note}*\n\n{txt_out.read_text(encoding='utf-8')}\n"))
+            else:
+                rows[cat if cat in rows else "skip"].append(f"| `{rel}` | {orig_target} | {st} |")
+            emit(f"[{idx}/{tot}] {rel} -> {st}", idx, tot, str(rel))
+
+        written, used_md, created = [], set(), datetime.now().strftime("%Y-%m-%d %H:%M")
+        for gname, entries in sorted(groups.items(), key=lambda x: x[0].lower()):
+            parts = split_chunks("\n---\n\n".join(e[3] for e in entries))
+            base_md = clean_name(gname)
+            for pi, part in enumerate(parts, 1):
+                suf = f"_Teil{pi}" if len(parts) > 1 else ""
+                fname, n = f"{base_md}{suf}.md", 2
+                while fname.lower() in used_md or fname == "00_UEBERSICHT.md": fname, n = f"{base_md}{suf}_{n}.md", n + 1
+                used_md.add(fname.lower())
+                (output_dir / fname).write_text(f"---\ngenerator: {APP_NAME} v{VERSION}\nquelle: {gname}\nerstellt: {created}\n---\n\n" + part, encoding="utf-8")
+                written.append(fname)
+                if pi == 1:
+                    for rel_s, st, cat, _ in entries: rows["hint" if cat == "hint" else "ok"].append(f"| `{rel_s}` | `{fname}` | {st} |")
+
+        def sec(title, key): return [f"## {title}", "| Datei | Ziel | Status |", "|---|---|---|", *rows[key], ""] if rows[key] else []
+        report = [f"---\ngenerator: {APP_NAME} v{VERSION}\nquelle: {target}\nerstellt: {created}\n---", f"# {APP_NAME} – Uebersicht: {target.name}", "",
+                  f"- **Konvertiert (OK):** {counts['ok']}", f"- **Hinweise:** {counts['hint']}", f"- **Duplikate / Uebersprungen:** {counts['skip']}",
+                  f"- **Fehler:** {counts['error']}", f"- **Markdown-Dateien:** {len(written)}", f"- **Bilder (`Bilder/`):** {len(set(x[1] for x in images_kept))}",
+                  f"- **Originale (`Originale/`):** {len(originals)}", ""]
+        report += sec("Fehler", "error") + sec("Hinweise", "hint") + sec("Uebersprungen / Duplikate", "skip") + sec("Erfolgreich konvertiert", "ok")
+        report_path = output_dir / "00_UEBERSICHT.md"
+        report_path.write_text("\n".join(report), encoding="utf-8")
+        emit(f"Fertig! {len(written)} Markdown-Dateien in: {output_dir}", tot, tot)
+        return {"output_dir": output_dir, "report_path": report_path, "written_files": written, "counts": counts, "fallback": fallback_used, "originals": originals}
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--worker":
+        try: res = worker_convert(json.loads(Path(sys.argv[2]).read_text(encoding="utf-8")))
+        except Exception as e: res = {"cat": "error", "status": f"{type(e).__name__}: {e}", "keep_original": True, "has_text": False}
+        Path(sys.argv[3]).write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+    elif len(sys.argv) > 1:
+        convert_target(Path(sys.argv[1]))
+    else:
+        print("Usage: python spacedrop_core.py <FOLDER_OR_FILE>")

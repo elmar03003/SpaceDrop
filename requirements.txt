@@ -1,0 +1,9 @@
+PyMuPDF>=1.24
+Pillow
+python-docx
+python-pptx
+openpyxl
+xlrd
+zstandard
+pyobjc-framework-Cocoa
+ocrmac

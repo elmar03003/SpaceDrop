@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 560" width="820" height="560">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="win" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e2430"/>
+      <stop offset="100%" stop-color="#161b24"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+  <rect width="820" height="560" rx="18" fill="url(#bg)"/>
+  <g filter="url(#shadow)">
+    <rect x="70" y="34" width="680" height="492" rx="16" fill="url(#win)" stroke="#334155" stroke-width="1.2"/>
+  </g>
+  <circle cx="96" cy="56" r="6" fill="#ff5f57"/>
+  <circle cx="116" cy="56" r="6" fill="#febc2e"/>
+  <circle cx="136" cy="56" r="6" fill="#28c840"/>
+  <text x="410" y="61" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600">SpaceDrop</text>
+  <rect x="98" y="82" width="38" height="38" rx="10" fill="#14b8a6" fill-opacity="0.18" stroke="#14b8a6" stroke-width="1.5"/>
+  <text x="117" y="108" text-anchor="middle" fill="#2dd4bf" font-family="-apple-system, sans-serif" font-size="20">↓</text>
+  <text x="148" y="101" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="20" font-weight="700">SpaceDrop</text>
+  <text x="148" y="119" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12">Ordner oder Dateien reinziehen – sauberer Export für Perplexity Spaces.</text>
+  <rect x="98" y="136" width="624" height="118" rx="14" fill="#14b8a6" fill-opacity="0.08" stroke="#14b8a6" stroke-width="1.8" stroke-dasharray="6 5"/>
+  <text x="410" y="184" text-anchor="middle" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="17" font-weight="700">Hier ablegen</text>
+  <text x="410" y="207" text-anchor="middle" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12">PDF · Word · PowerPoint · Excel · ZIP/TAR · Figma · HTML/CSS/JS · Bilder (Apple Vision OCR)</text>
+  <rect x="98" y="270" width="126" height="32" rx="8" fill="#0d9488"/>
+  <text x="161" y="291" text-anchor="middle" fill="#ffffff" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="600">Auswählen …</text>
+  <rect x="234" y="270" width="116" height="32" rx="8" fill="#273142" stroke="#3b485e"/>
+  <text x="292" y="291" text-anchor="middle" fill="#e2e8f0" font-family="-apple-system, sans-serif" font-size="12.5">Zielordner</text>
+  <rect x="360" y="270" width="116" height="32" rx="8" fill="#273142" stroke="#3b485e"/>
+  <text x="418" y="291" text-anchor="middle" fill="#e2e8f0" font-family="-apple-system, sans-serif" font-size="12.5">Prüfbericht</text>
+  <rect x="486" y="270" width="236" height="32" rx="8" fill="#332229" stroke="#f43f5e" stroke-opacity="0.5"/>
+  <text x="604" y="291" text-anchor="middle" fill="#fda4af" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="600">Hochgeladen → Löschen</text>
+  <g font-family="-apple-system, BlinkMacSystemFont, sans-serif">
+    <rect x="98" y="318" width="146" height="66" rx="12" fill="#232c3b"/>
+    <text x="171" y="352" text-anchor="middle" fill="#4ade80" font-size="26" font-weight="700">66</text>
+    <text x="171" y="372" text-anchor="middle" fill="#94a3b8" font-size="11">konvertiert</text>
+    <rect x="257" y="318" width="146" height="66" rx="12" fill="#232c3b"/>
+    <text x="330" y="352" text-anchor="middle" fill="#fb923c" font-size="26" font-weight="700">3</text>
+    <text x="330" y="372" text-anchor="middle" fill="#94a3b8" font-size="11">mit Hinweis</text>
+    <rect x="416" y="318" width="146" height="66" rx="12" fill="#232c3b"/>
+    <text x="489" y="352" text-anchor="middle" fill="#cbd5e1" font-size="26" font-weight="700">10</text>
+    <text x="489" y="372" text-anchor="middle" fill="#94a3b8" font-size="11">übersprungen</text>
+    <rect x="575" y="318" width="147" height="66" rx="12" fill="#232c3b"/>
+    <text x="648" y="352" text-anchor="middle" fill="#f87171" font-size="26" font-weight="700">0</text>
+    <text x="648" y="372" text-anchor="middle" fill="#94a3b8" font-size="11">Fehler</text>
+  </g>
+  <rect x="98" y="398" width="624" height="8" rx="4" fill="#14b8a6"/>
+  <text x="98" y="424" fill="#f1f5f9" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="600">Fertig · 45 Markdown-Dateien in WebTech_WS2026_Space</text>
+  <rect x="98" y="436" width="624" height="72" rx="10" fill="#11161f" stroke="#263042"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#94a3b8">
+    <text x="112" y="456">[64/66] VO_05.pdf -&gt; OK (PDF, 41 S., 41 OCR)</text>
+    <text x="112" y="474">[65/66] Design Challenge.fig -&gt; OK (Figma, 34 Texte) + Original beigelegt</text>
+    <text x="112" y="492" fill="#2dd4bf">Fertig! 45 Markdown-Dateien + 00_UEBERSICHT.md bereit für Perplexity Space.</text>
+  </g>
+</svg>

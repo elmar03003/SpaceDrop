@@ -59,6 +59,27 @@ Der Installer:
 
 ---
 
+## Deinstallieren
+
+Ein Befehl im **Terminal**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/elmar03003/SpaceDrop/main/uninstall.sh | zsh
+```
+
+Oder manuell:
+
+```bash
+pkill -f spacedrop_gui.py
+rm -rf "$HOME/Applications/SpaceDrop.app"
+rm -rf "$HOME/Library/Application Support/SpaceDrop"
+rm -f "$HOME/Library/Logs/SpaceDrop.log"
+```
+
+Ist SpaceDrop im Dock angepinnt, zieh das Icon einfach heraus. Deine erzeugten `*_Space`-Exportordner und deine Original-Kursdateien werden **nicht** angefasst — lösche sie bei Bedarf selbst.
+
+---
+
 ## So funktioniert's in 3 Schritten
 
 1. **Reinziehen:** Zieh deinen heruntergeladenen eCampus-Ordner (oder einzelne Dateien) in **SpaceDrop**.

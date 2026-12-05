@@ -59,6 +59,27 @@ The installer:
 
 ---
 
+## Uninstall
+
+One command in **Terminal**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/elmar03003/SpaceDrop/main/uninstall.sh | zsh
+```
+
+Or manually:
+
+```bash
+pkill -f spacedrop_gui.py
+rm -rf "$HOME/Applications/SpaceDrop.app"
+rm -rf "$HOME/Library/Application Support/SpaceDrop"
+rm -f "$HOME/Library/Logs/SpaceDrop.log"
+```
+
+If SpaceDrop is pinned in the Dock, drag its icon out. Your generated `*_Space` export folders and original course files are **not** touched — delete them yourself if you no longer need them.
+
+---
+
 ## 3-Step Workflow
 
 1. **Drop** your downloaded eCampus / Moodle folder (or individual files) into **SpaceDrop**.

@@ -306,9 +306,6 @@ class AppController(NSObject):
 
 def main():
     app = NSApplication.sharedApplication(); app.setActivationPolicy_(0)
-    app_img = load_app_icon()
-    if app_img is not None:
-        app.setApplicationIconImage_(app_img)
     menubar = NSMenu.alloc().init(); app_item = NSMenuItem.alloc().init(); menubar.addItem_(app_item)
     app_menu = NSMenu.alloc().init(); app_menu.addItem_(NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("SpaceDrop beenden", "terminate:", "q"))
     app_item.setSubmenu_(app_menu); app.setMainMenu_(menubar)

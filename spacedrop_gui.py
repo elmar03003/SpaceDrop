@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import spacedrop_core as core
 
 LOG_FILE = Path.home() / "Library" / "Logs" / "SpaceDrop.log"
+ICON_PATH = Path.home() / "Library" / "Application Support" / "SpaceDrop" / "icon.png"
 W, H = 680, 800
 INTERNAL_NAMES = {"spacedrop_core.py", "spacedrop_gui.py", "selftest_spacedrop.py"}
 
@@ -47,6 +48,14 @@ def symbol(name, size):
         return img.imageWithSymbolConfiguration_(cfg) or img
     except Exception:
         return None
+
+
+def load_app_icon():
+    if ICON_PATH.exists():
+        img = NSImage.alloc().initWithContentsOfFile_(str(ICON_PATH))
+        if img is not None:
+            return img
+    return None
 
 
 class DropZoneView(NSView):
@@ -132,12 +141,16 @@ class AppController(NSObject):
         root.setMaterial_(21); root.setBlendingMode_(0); root.setState_(1)
         self.window.setContentView_(root)
 
-        icon = NSImageView.alloc().initWithFrame_(NSMakeRect(28, H - 72, 44, 44))
-        img = symbol("doc.text.magnifyingglass", 34)
-        if img is not None:
-            icon.setImage_(img)
-            try: icon.setContentTintColor_(NSColor.systemTealColor())
-            except Exception: pass
+        icon = NSImageView.alloc().initWithFrame_(NSMakeRect(26, H - 74, 48, 48))
+        app_img = load_app_icon()
+        if app_img is not None:
+            icon.setImage_(app_img)
+        else:
+            img = symbol("doc.text.magnifyingglass", 34)
+            if img is not None:
+                icon.setImage_(img)
+                try: icon.setContentTintColor_(NSColor.systemTealColor())
+                except Exception: pass
         root.addSubview_(icon)
         root.addSubview_(label("SpaceDrop", 84, 26, 540, 30, 23, True))
         root.addSubview_(label("Ordner oder Dateien reinziehen – sauberer Export für Perplexity Spaces.", 84, 58, 560, 18, 12, False, NSColor.secondaryLabelColor()))
@@ -293,6 +306,9 @@ class AppController(NSObject):
 
 def main():
     app = NSApplication.sharedApplication(); app.setActivationPolicy_(0)
+    app_img = load_app_icon()
+    if app_img is not None:
+        app.setApplicationIconImage_(app_img)
     menubar = NSMenu.alloc().init(); app_item = NSMenuItem.alloc().init(); menubar.addItem_(app_item)
     app_menu = NSMenu.alloc().init(); app_menu.addItem_(NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("SpaceDrop beenden", "terminate:", "q"))
     app_item.setSubmenu_(app_menu); app.setMainMenu_(menubar)

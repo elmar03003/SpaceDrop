@@ -47,35 +47,35 @@ python = base / "venv" / "bin" / "python"
 gui = base / "app" / "spacedrop_gui.py"
 icon_png = base / "icon.png"
 
-# Generate crisp 1024x1024 macOS squircle icon
-S = 1024
-img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-pad = 100
-x0, y0, x1, y1, rad = pad, pad, S - pad, S - pad, 185
-grad = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+# Generate 1024x1024 macOS squircle icon (drawn at 4x, then downsampled for smooth edges)
+k, S = 4, 1024
+W = S * k
+q = lambda v: int(round(v * k))
+img = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+pad, rad = 100, 185
+x0, y0, x1, y1 = pad, pad, S - pad, S - pad
+grad = Image.new("RGBA", (W, W), (0, 0, 0, 0))
 gd = ImageDraw.Draw(grad)
-for y in range(y0, y1):
-    t = (y - y0) / (y1 - y0)
-    gd.line([(x0, y), (x1, y)], fill=(int(12 + 8 * t), int(28 + 115 * t), int(46 + 100 * t), 255))
-mask = Image.new("L", (S, S), 0)
-ImageDraw.Draw(mask).rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=255)
+for y in range(q(y0), q(y1)):
+    t = (y - q(y0)) / (q(y1) - q(y0))
+    gd.line([(q(x0), y), (q(x1), y)], fill=(int(12 + 8 * t), int(28 + 115 * t), int(46 + 100 * t), 255))
+mask = Image.new("L", (W, W), 0)
+ImageDraw.Draw(mask).rounded_rectangle([q(x0), q(y0), q(x1), q(y1)], radius=q(rad), fill=255)
 img.paste(grad, (0, 0), mask)
 d = ImageDraw.Draw(img)
-d.rounded_rectangle([x0 + 4, y0 + 4, x1 - 4, y1 - 4], radius=rad - 4, outline=(94, 234, 212, 95), width=8)
+d.rounded_rectangle([q(x0 + 4), q(y0 + 4), q(x1 - 4), q(y1 - 4)], radius=q(rad - 4), outline=(94, 234, 212, 95), width=q(8))
 tray = (240, 253, 250, 245)
-d.rounded_rectangle([268, 595, 756, 735], radius=44, outline=tray, width=38)
-cut = Image.new("L", (S, S), 0)
-ImageDraw.Draw(cut).rectangle([310, 560, 714, 650], fill=255)
+d.rounded_rectangle([q(268), q(595), q(756), q(735)], radius=q(44), outline=tray, width=q(38))
+cut = Image.new("L", (W, W), 0)
+ImageDraw.Draw(cut).rectangle([q(310), q(560), q(714), q(650)], fill=255)
 img.paste(grad, (0, 0), cut)
 d = ImageDraw.Draw(img)
-d.ellipse([268, 595, 306, 633], fill=tray)
-d.ellipse([718, 595, 756, 633], fill=tray)
+d.ellipse([q(268), q(595), q(306), q(633)], fill=tray)
+d.ellipse([q(718), q(595), q(756), q(633)], fill=tray)
 cx = S // 2
-d.rounded_rectangle([cx - 24, 255, cx + 24, 575], radius=24, fill=tray)
-d.polygon([(cx, 630), (cx - 132, 488), (cx - 88, 452), (cx, 544), (cx + 88, 452), (cx + 132, 488)], fill=tray)
-sx, sy = 710, 300
-d.polygon([(sx, sy - 42), (sx + 13, sy - 13), (sx + 42, sy), (sx + 13, sy + 13),
-           (sx, sy + 42), (sx - 13, sy + 13), (sx - 42, sy), (sx - 13, sy - 13)], fill=(153, 246, 228, 240))
+d.rounded_rectangle([q(cx - 24), q(255), q(cx + 24), q(575)], radius=q(24), fill=tray)
+d.polygon([(q(cx), q(630)), (q(cx - 132), q(488)), (q(cx - 88), q(452)), (q(cx), q(544)), (q(cx + 88), q(452)), (q(cx + 132), q(488))], fill=tray)
+img = img.resize((S, S), Image.Resampling.LANCZOS)
 img.save(icon_png)
 
 apps = home / "Applications"

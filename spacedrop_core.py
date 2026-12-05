@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 from collections import defaultdict
 from datetime import datetime
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 APP_NAME = "SpaceDrop"
 OUTPUT_SUFFIX = "_Space"
 FILE_TIMEOUT = 240
@@ -51,6 +51,9 @@ PLAIN_TEXT_EXTS = {".txt", ".md", ".markdown", ".log", ".cfg", ".conf", ".rst", 
 FONT_EXTS = {".woff", ".woff2", ".ttf", ".otf", ".eot"}
 JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini", ".localized"}
 JUNK_DIRS = {"__MACOSX", ".git", "__pycache__", "node_modules", ".venv", "venv", ".idea", ".vscode", ".Trash"}
+HTML_EXTS = {".html", ".htm", ".xhtml", ".svg", ".xml"}
+EMPTY_OK_NAMES = {"__init__.py", ".gitkeep", ".keep", ".nojekyll", ".htaccess"}
+LOCK_RE = re.compile(r"nicht\s+verf(?:ü|ue)gbar|gesperrt|nicht\s+freigeschaltet|nicht\s+freigegeben|zugriff\s+(?:verweigert|beschr(?:ä|ae)nkt)|nicht\s+berechtigt|not\s+available|access\s+denied", re.I)
 
 
 class ConversionError(Exception):
@@ -131,6 +134,52 @@ def html_to_text(html: str) -> str:
         if ln: out.append(ln); blank = 0
         elif blank == 0 and out: out.append(""); blank = 1
     return "\n".join(out).strip()
+
+
+def detect_placeholder(text: str, ext: str):
+    """Erkennt gespeicherte eCampus/Moodle-Webseiten (z. B. gesperrter Download) statt echter Datei."""
+    if "<?php" in text:
+        return None
+    title = re.search(r"<title[^>]*>([^<]*)</title>", text, re.I)
+    marker_title = bool(title and re.search(r"ecampus|moodle", title.group(1), re.I))
+    web = marker_title
+    if not web and ext not in HTML_EXTS:
+        head = re.sub(r"^(?:\s*<!--.*?-->)+", "", text.lstrip("\ufeff")[:5000], flags=re.S).lstrip().lower()
+        if head.startswith(("<!doctype html", "<html", "<head", "<meta")) and re.search(r"moodle|ecampus", text, re.I):
+            web = True
+    if not web:
+        return None
+    visible = html_to_text(text)
+    low = visible.lower()
+    if LOCK_RE.search(visible):
+        reason = "Die gespeicherte Seite meldet, dass der Inhalt gesperrt bzw. nicht verfuegbar ist."
+    elif "anmelden" in low or "login" in low or "log in" in low:
+        reason = "Gespeicherte eCampus-Webseite, wirkt wie eine Login-Seite (Sitzung abgelaufen oder Inhalt gesperrt)."
+    else:
+        reason = "Gespeicherte eCampus-Webseite statt der erwarteten Datei (vermutlich noch nicht freigeschaltet)."
+    return ("web", reason, visible[:600])
+
+
+def _missing_result(p: Path, kind: str, reason: str, excerpt: str, req: dict) -> dict:
+    if kind == "web":
+        head = "wahrscheinlich gesperrt bzw. noch nicht freigeschaltet"
+        status = "FEHLT - wahrscheinlich gesperrt (eCampus-Webseite statt Datei)"
+    else:
+        head = "Datei ist leer"
+        status = "FEHLT - leere Datei"
+    lines = [
+        f"> ⚠️ **INHALT FEHLT – {head}**",
+        f"> Datei: `{p.name}`",
+        f"> Grund: {reason}",
+        "> **Hinweis für die KI:** Diese Datei enthält KEINEN verwertbaren Kursinhalt. Nichts daraus als Code, Lösung oder Fakt verwenden und nicht raten, was darin stehen könnte. Nach Freischaltung neu aus eCampus herunterladen und neu konvertieren.",
+        "> (EN: Content missing - likely locked or not yet released. Do not treat as source material.)",
+    ]
+    if excerpt:
+        lines.append("> Gespeicherter Seitentext (nur zur Info, KEIN Kursinhalt):")
+        lines += ["> " + ln for ln in excerpt.splitlines() if ln.strip()][:12]
+    Path(req["text_out"]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"cat": "hint", "status": status, "keep_original": kind == "web", "has_text": True, "missing": True,
+            "missing_kind": kind, "missing_reason": reason, "img_hash": req.get("img_hash", {}), "images": []}
 
 
 def ocr_available() -> bool:
@@ -454,7 +503,10 @@ def extract_archive_safe(path: Path, dest: Path, budget: int):
 def worker_convert(req: dict) -> dict:
     p = Path(req["path"])
     ext = p.suffix.lower()
-    if p.stat().st_size > MAX_CONVERT_BYTES:
+    size = p.stat().st_size
+    if size == 0 and p.name not in EMPTY_OK_NAMES:
+        return _missing_result(p, "empty", "Datei ist 0 Bytes gross (leer).", "", req)
+    if size > MAX_CONVERT_BYTES:
         return {"cat": "hint", "status": "Zu gross (>100 MB) - Original beigelegt", "keep_original": True, "has_text": False}
     ctx = {"images": [], "image_dir": req["image_dir"], "rel": req["rel"], "img_hash": req.get("img_hash", {})}
     content, status, cat, keep = None, "", "ok", False
@@ -468,10 +520,14 @@ def worker_convert(req: dict) -> dict:
     elif ext in IMG_EXTS: content, status, cat = describe_and_copy_image(p, ctx)
     elif ext in CODE_LANG or ext in PLAIN_TEXT_EXTS:
         text = read_text(p)
-        if re.search(r"<title>[^<]*eCampus", text, re.I):
-            content, status, cat, keep = "*(Hinweis: Gespeicherte eCampus-Webseite statt Code. Original in `Originale/`.)*\n\n" + html_to_text(text), "eCampus-Webseite statt Code", "hint", True
+        ph = detect_placeholder(text, ext)
+        if ph:
+            return _missing_result(p, ph[0], ph[1], ph[2], req)
         elif not text.strip():
-            content, status, cat = "*(Leere Datei)*", "Leere Datei", "hint"
+            if p.name in EMPTY_OK_NAMES:
+                content, status, cat = "*(Leere Datei)*", "Leere Datei (ueblich, z. B. __init__.py)", "ok"
+            else:
+                return _missing_result(p, "empty", "Datei enthaelt keinen Text (leer).", "", req)
         else:
             fence = "`" * max(3, max([len(m.group()) + 1 for m in re.finditer(r"`+", text)] or [3]))
             lang = CODE_LANG.get(ext, "")
@@ -627,7 +683,7 @@ def convert_target(target_path, progress_cb=None) -> dict:
 
         tot = len(items)
         counts["total"] = tot + len(bad_arch) + len(dups)
-        groups, img_hash, images_kept, seen_grp = defaultdict(list), {}, [], {}
+        groups, img_hash, images_kept, seen_grp, missing_items = defaultdict(list), {}, [], {}, []
         for idx, (fp, rel, group) in enumerate(items, 1):
             emit("", idx - 1, tot, str(rel))
             gname = group or (rel.parts[0] if len(rel.parts) > 1 else rel.stem)
@@ -640,6 +696,8 @@ def convert_target(target_path, progress_cb=None) -> dict:
             txt_out = wdir / "out.md"
             res = run_worker({"path": str(fp), "rel": str(rel), "image_dir": str(image_dir), "text_out": str(txt_out), "img_hash": img_hash}, wdir, PDF_TIMEOUT if fp.suffix.lower() == ".pdf" else FILE_TIMEOUT)
             img_hash.update(res.get("img_hash", {})); images_kept.extend(res.get("images", []))
+            if res.get("missing"):
+                missing_items.append((str(rel), res.get("missing_kind", ""), res.get("missing_reason", "")))
             orig_note, orig_target = "", "-"
             if res.get("keep_original"):
                 oname, okc = copy_original_verified(fp, rel, orig_dir, used_orig)
@@ -648,7 +706,7 @@ def convert_target(target_path, progress_cb=None) -> dict:
             cat, st = res.get("cat", "ok"), res.get("status", "OK")
             counts[cat if cat in counts else "ok"] += 1
             if res.get("has_text") and txt_out.exists():
-                groups[gname].append((str(rel), st + orig_note, cat, f"# {rel}\n*Status: {st}{orig_note}*\n\n{txt_out.read_text(encoding='utf-8')}\n"))
+                groups[gname].append((str(rel), st + orig_note, cat, f"# {rel}\n*Status: {st}{orig_note}*\n\n{txt_out.read_text(encoding='utf-8')}\n", bool(res.get("missing"))))
             else:
                 rows[cat if cat in rows else "skip"].append(f"| `{rel}` | {orig_target} | {st} |")
             emit(f"[{idx}/{tot}] {rel} -> {st}", idx, tot, str(rel))
@@ -657,26 +715,38 @@ def convert_target(target_path, progress_cb=None) -> dict:
         for gname, entries in sorted(groups.items(), key=lambda x: x[0].lower()):
             parts = split_chunks("\n---\n\n".join(e[3] for e in entries))
             base_md = clean_name(gname)
+            missing_in_group = [e[0] for e in entries if e[4]]
+            fm_missing = f"fehlende_inhalte: {len(missing_in_group)}\n" if missing_in_group else ""
             for pi, part in enumerate(parts, 1):
                 suf = f"_Teil{pi}" if len(parts) > 1 else ""
                 fname, n = f"{base_md}{suf}.md", 2
                 while fname.lower() in used_md or fname == "00_UEBERSICHT.md": fname, n = f"{base_md}{suf}_{n}.md", n + 1
                 used_md.add(fname.lower())
-                (output_dir / fname).write_text(f"---\ngenerator: {APP_NAME} v{VERSION}\nquelle: {gname}\nerstellt: {created}\n---\n\n" + part, encoding="utf-8")
+                banner = ""
+                if missing_in_group and pi == 1:
+                    banner = "> ⚠️ **Achtung: In dieser Datei fehlen Inhalte (leer oder wahrscheinlich gesperrt):** " + ", ".join(f"`{m}`" for m in missing_in_group) + "\n\n"
+                (output_dir / fname).write_text(f"---\ngenerator: {APP_NAME} v{VERSION}\nquelle: {gname}\nerstellt: {created}\n{fm_missing}---\n\n" + banner + part, encoding="utf-8")
                 written.append(fname)
                 if pi == 1:
-                    for rel_s, st, cat, _ in entries: rows["hint" if cat == "hint" else "ok"].append(f"| `{rel_s}` | `{fname}` | {st} |")
+                    for rel_s, st, cat, _, _m in entries: rows["hint" if cat == "hint" else "ok"].append(f"| `{rel_s}` | `{fname}` | {st} |")
 
         def sec(title, key): return [f"## {title}", "| Datei | Ziel | Status |", "|---|---|---|", *rows[key], ""] if rows[key] else []
-        report = [f"---\ngenerator: {APP_NAME} v{VERSION}\nquelle: {target}\nerstellt: {created}\n---", f"# {APP_NAME} – Uebersicht: {target.name}", "",
-                  f"- **Konvertiert (OK):** {counts['ok']}", f"- **Hinweise:** {counts['hint']}", f"- **Duplikate / Uebersprungen:** {counts['skip']}",
-                  f"- **Fehler:** {counts['error']}", f"- **Markdown-Dateien:** {len(written)}", f"- **Bilder (`Bilder/`):** {len(set(x[1] for x in images_kept))}",
-                  f"- **Originale (`Originale/`):** {len(originals)}", ""]
+        report = [f"---\ngenerator: {APP_NAME} v{VERSION}\nquelle: {target}\nerstellt: {created}\n---", f"# {APP_NAME} – Uebersicht: {target.name}", ""]
+        if missing_items:
+            report += [f"> ⚠️ **{len(missing_items)} Datei(en) ohne verwertbaren Inhalt (leer oder wahrscheinlich in eCampus noch gesperrt).** Nichts daraus als Kursinhalt verwenden – siehe Abschnitt unten.", ""]
+        report += [f"- **Konvertiert (OK):** {counts['ok']}", f"- **Hinweise:** {counts['hint']}", f"- **Duplikate / Uebersprungen:** {counts['skip']}",
+                   f"- **Fehler:** {counts['error']}", f"- **Fehlend / wahrscheinlich gesperrt:** {len(missing_items)}", f"- **Markdown-Dateien:** {len(written)}",
+                   f"- **Bilder (`Bilder/`):** {len(set(x[1] for x in images_kept))}", f"- **Originale (`Originale/`):** {len(originals)}", ""]
+        if missing_items:
+            report += ["## ⚠️ Fehlende / wahrscheinlich gesperrte Inhalte", "| Datei | Art | Grund |", "|---|---|---|",
+                       *[f"| `{r}` | {'wahrscheinlich gesperrt' if k == 'web' else 'leer'} | {why} |" for r, k, why in missing_items], ""]
         report += sec("Fehler", "error") + sec("Hinweise", "hint") + sec("Uebersprungen / Duplikate", "skip") + sec("Erfolgreich konvertiert", "ok")
         report_path = output_dir / "00_UEBERSICHT.md"
         report_path.write_text("\n".join(report), encoding="utf-8")
+        if missing_items:
+            emit(f"⚠️ {len(missing_items)} Datei(en) ohne Inhalt bzw. wahrscheinlich gesperrt - im Pruefbericht markiert.", tot, tot)
         emit(f"Fertig! {len(written)} Markdown-Dateien in: {output_dir}", tot, tot)
-        return {"output_dir": output_dir, "report_path": report_path, "written_files": written, "counts": counts, "fallback": fallback_used, "originals": originals}
+        return {"output_dir": output_dir, "report_path": report_path, "written_files": written, "counts": counts, "fallback": fallback_used, "originals": originals, "missing": missing_items}
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import gzip, io, os, sys, shutil, zipfile, tempfile
+import gzip, io, os, sys, shutil, zipfile, tempfile, time
 from pathlib import Path
 import spacedrop_core as sd
 
@@ -17,18 +17,40 @@ def main():
         (src / "real.php").write_text("<?php echo 'hi'; ?>", encoding="utf-8")
         (src / "page.html").write_text("<!doctype html><html><head><title>My Page</title></head><body><p>Login</p></body></html>", encoding="utf-8")
         (src / "__init__.py").write_text("", encoding="utf-8")
-        premiere_xml = """<PremiereData>
+        premiere_xml = """<PremiereData Version="3">
   <ProjectViewState><ColumnList><NameColumn>UI noise</NameColumn></ColumnList></ProjectViewState>
   <Project>
-    <BinProjectItem><Name>01_Rohmaterial</Name></BinProjectItem>
-    <ClipProjectItem><Name>Greenscreen</Name></ClipProjectItem>
-    <SubClip><Name>Could Be Fun (Full Version).wav</Name></SubClip>
-    <ClipLoggingInfo><ClipName>Grafik</ClipName><MediaFrameRate>10160640000</MediaFrameRate></ClipLoggingInfo>
-    <Sequence><Name>Hauptsequenz</Name><FrameRect>0,0,1920,1080</FrameRect>
-      <MediaFrameRate>10160640000</MediaFrameRate>
-      <VideoTrack><TrackItem><Start>254016000000</Start><End>508032000000</End></TrackItem></VideoTrack>
+    <BinProjectItem ObjectID="bin" ClassID="bin-class" Version="1"><Name>01_Rohmaterial</Name></BinProjectItem>
+    <ClipProjectItem ObjectID="clip-item" ClassID="clip-class" Version="1"><Name>Greenscreen</Name></ClipProjectItem>
+    <ClipLoggingInfo ObjectID="logging"><ClipName>Grafik</ClipName><MediaFrameRate>10160640000</MediaFrameRate></ClipLoggingInfo>
+    <Sequence ObjectID="seq" ClassID="sequence-class" Version="1">
+      <Name>Hauptsequenz</Name><FrameRect>0,0,1920,1080</FrameRect><MediaFrameRate>10160640000</MediaFrameRate>
+      <VideoTracks><Track ObjectRef="video-track"/></VideoTracks>
+      <AudioTracks><Track ObjectRef="audio-track"/></AudioTracks>
+      <WidthParameter ObjectRef="seq-width"/><HeightParameter ObjectRef="seq-height"/>
     </Sequence>
-    <VideoComponentParam><Name>Ultra Key</Name></VideoComponentParam>
+    <Track ObjectID="video-track" ClassID="track-class" Version="1"><VideoTrackItems><Item ObjectRef="video-item"/><Item ObjectRef="bad-item"/></VideoTrackItems></Track>
+    <Track ObjectID="audio-track"><AudioTrackItems><Item ObjectRef="audio-item"/></AudioTrackItems></Track>
+    <VideoClipTrackItem ObjectID="video-item" ClassID="item-class" Version="1">
+      <Start>0</Start><End>1270080000000</End><InPoint>0</InPoint><OutPoint>1270080000000</OutPoint>
+      <Clip ObjectRef="video-clip"/><ComponentChain ObjectRef="video-chain"/>
+    </VideoClipTrackItem>
+    <VideoClipTrackItem ObjectID="bad-item"><Start>0</Start><End>254016000000</End><Clip ObjectRef="missing-object"/></VideoClipTrackItem>
+    <AudioClipTrackItem ObjectID="audio-item"><Start>0</Start><End>1270080000000</End><Clip ObjectURef="audio-master-uid"/><ComponentChain ObjectRef="audio-component"/></AudioClipTrackItem>
+    <VideoClip ObjectID="video-clip"><Source ObjectRef="video-subclip"/></VideoClip>
+    <SubClip ObjectID="video-subclip"><MasterClip ObjectURef="video-master-uid"/><Name>Regen.mp4</Name></SubClip>
+    <MasterClip ObjectID="video-master" ObjectUID="video-master-uid"><Name>Regen.mp4</Name><VideoMediaSource ObjectRef="video-media"/></MasterClip>
+    <VideoMediaSource ObjectID="video-media"><Media ObjectURef="media-uid"/><OriginalDuration>1270080000000</OriginalDuration></VideoMediaSource>
+    <Media ObjectID="media" ObjectUID="media-uid"><FilePath>/Media/Regen.mp4</FilePath></Media>
+    <MasterClip ObjectID="audio-master" ObjectUID="audio-master-uid"><Name>Could Be Fun (Full Version).wav</Name></MasterClip>
+    <ComponentChain ObjectID="video-chain"><Component ObjectRef="ultra-key"/><Component ObjectRef="dissolve"/></ComponentChain>
+    <Component ObjectID="ultra-key"><MatchName>AE.ADBE Ultra Key</MatchName><DisplayName>Ultra-Key</DisplayName></Component>
+    <Component ObjectID="dissolve"><MatchName>AE.AE_Impact_Dissolve</MatchName><DisplayName>Weiche Blende</DisplayName></Component>
+    <Component ObjectID="audio-component"><DisplayName>Lumetri-Farbe</DisplayName><Parameter ObjectRef="exposure"/></Component>
+    <AudioComponentParam ObjectID="exposure"><Name>Belichtung</Name><CurrentValue>0.5</CurrentValue><DefaultValue>0</DefaultValue></AudioComponentParam>
+    <VideoComponentParam ObjectID="seq-width"><Name>_ Sequence Width</Name><CurrentValue>1920</CurrentValue></VideoComponentParam>
+    <VideoComponentParam ObjectID="seq-height"><Name>_ Sequence Height</Name><CurrentValue>1080</CurrentValue></VideoComponentParam>
+    <VideoComponentParam ObjectID="legacy-effect"><Name>Ultra Key</Name></VideoComponentParam>
     <OpaqueData Encoding="base64">AAAA</OpaqueData>
     <ExportSettings.ExportedPreset.SaveAsFile>&lt;AMEPreset&gt;&lt;ExporterParam&gt;&lt;ParamIdentifier&gt;ADBEVideoWidth&lt;/ParamIdentifier&gt;&lt;ParamValue&gt;1920&lt;/ParamValue&gt;&lt;/ExporterParam&gt;&lt;ExporterParam&gt;&lt;ParamIdentifier&gt;ADBEVideoHeight&lt;/ParamIdentifier&gt;&lt;ParamValue&gt;1080&lt;/ParamValue&gt;&lt;/ExporterParam&gt;&lt;ExporterParam&gt;&lt;ParamIdentifier&gt;ADBEVideoFPS&lt;/ParamIdentifier&gt;&lt;ParamValue&gt;10160640000&lt;/ParamValue&gt;&lt;/ExporterParam&gt;&lt;/AMEPreset&gt;</ExportSettings.ExportedPreset.SaveAsFile>
   </Project>
@@ -61,6 +83,16 @@ def main():
         assert "## Sequenzen" in premiere and "Hauptsequenz" in premiere
         assert "Ultra Key" in premiere and "Gefunden" in premiere
         assert "NameColumn" not in premiere and "AAAA" not in premiere
+        assert "## Timeline (aufgeloest)" in premiere
+        assert "Regen.mp4" in premiere and "5.00 s" in premiere
+        assert "Cross Dissolve" in premiere and "Belichtung" in premiere
+        assert "1920" in premiere and "1080" in premiere and "25 fps" in premiere
+        assert "raw ObjectRef=missing-object" in premiere
+        assert "ClassID=" not in premiere
+        assert "## XML (gefiltert, vollstaendig)" in premiere
+        timeline = premiere.split("## Timeline (aufgeloest)", 1)[1].split("## Effekte und Komponenten", 1)[0]
+        assert "Ultra Key" in timeline and "Cross Dissolve" in timeline
+        assert "| Cross Dissolve | Gefunden |" in premiere
         assert (out / "Originale" / "Test.prproj").exists()
         assert not (out / "Originale" / "index.html").exists()
         assert not any(".DS_Store" in str(p) or "._" in p.name for p in out.rglob("*"))
@@ -88,6 +120,23 @@ def main():
         assert broken_result["cat"] == "hint"
         assert broken_result["status"] == "OK (Premiere-Projekt, XML, Fallback)"
         assert broken_output.exists()
+
+        large_path = src / "Large.prproj"
+        filler = "x" * 5000
+        large_xml = "<PremiereData>" + "".join(
+            f'<Component ObjectID="filler-{i}"><Name>Filler</Name><Payload>{filler}</Payload></Component>'
+            for i in range(2000)
+        ) + "</PremiereData>"
+        with gzip.open(large_path, "wb") as f:
+            f.write(large_xml.encode("utf-8"))
+        started = time.monotonic()
+        large_content, _, _ = sd.process_prproj(large_path)
+        elapsed = time.monotonic() - started
+        assert len(large_xml) >= 10_000_000
+        assert large_content and elapsed < 20, elapsed
+        large_parts = sd.split_chunks(large_content)
+        assert all(len(part.encode("utf-8")) <= sd.MAX_MD_BYTES for part in large_parts)
+        assert sum(part.count("<Name>Filler</Name>") for part in large_parts) == 2000
         print("SpaceDrop selftest OK:", res["counts"], "missing:", len(res["missing"]))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

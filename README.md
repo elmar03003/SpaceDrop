@@ -36,7 +36,7 @@ If you use **Perplexity Spaces** for university courses, research, or project do
 | Nested `.zip`, `.tar.gz`, `Flexbox(1).zip` duplicates | Unpacked recursively, grouped into clean `.md` files |
 | `.DS_Store`, `__MACOSX/._*`, duplicate assets | Automatically filtered & deduplicated |
 | Slides with embedded code screenshots | Text layer + local Apple Vision OCR + structured tables |
-| Adobe Premiere Pro `.prproj` files | Readable project summary (bins, clips, sequences, effects, export preset) plus filtered XML; full original retained in `Originale/` |
+| Adobe Premiere Pro `.prproj` files | Complete readable project export (resolved timeline, clips, effects incl. German names, export preset, lossless filtered XML in parts); full original retained in `Originale/` |
 | `.fig`, `.woff2`, corrupt/encrypted files | Unmodified, SHA-256-verified copies in `Originale/` |
 | Hanging scripts on huge/weird files | Isolated worker subprocesses with hard timeouts |
 | Manual cleanup after upload | One-click **„Hochgeladen → Löschen“** button moves export to Trash |

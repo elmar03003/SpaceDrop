@@ -4,8 +4,9 @@ import os, sys, re, io, csv, json, stat, time, zlib, gzip, bz2, lzma, shutil, si
 import hashlib, tarfile, zipfile, tempfile, subprocess, unicodedata
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
+import xml.etree.ElementTree as ET
 
 VERSION = "1.0.1"
 APP_NAME = "SpaceDrop"
@@ -18,6 +19,7 @@ MAX_ARCHIVE_BYTES = 1_500_000_000
 MAX_MD_BYTES = 650_000
 MAX_CONVERT_BYTES = 100_000_000
 MAX_PRPROJ_XML_BYTES = 1_500_000
+MAX_PRPROJ_PARSE_BYTES = 300_000_000
 MAX_XLSX_ROWS = 2000
 MAX_EMBEDDED_OCR = 25
 MAX_IMAGE_COPIES = 200
@@ -414,19 +416,341 @@ def process_fig(path: Path, ctx: dict):
     return "\n\n".join(parts) or None, f"OK (Figma, {count} Texte)", "ok" if count else "hint"
 
 
+PRPROJ_TICKS_PER_SECOND = 254016000000
+PRPROJ_ITEM_TAGS = {"BinProjectItem", "ClipProjectItem", "MasterClip", "Sequence"}
+PRPROJ_OMIT_TAGS = {
+    "ProjectViewState", "ProjectViewStates", "ProjectViewState.List", "ColumnList",
+    "OpaqueData", "ParamArbData", "ExportSettings.ExportedPreset.SaveAsFile",
+}
+PRPROJ_EFFECT_NAMES = (
+    "Ultra Key", "Warp Stabilizer", "Lumetri", "Cross Dissolve", "Dip to",
+    "Gaussian", "DeNoise", "Remix", "Essential Sound",
+)
+PRPROJ_EXPORT_PARAMS = (
+    "ADBEVideoWidth", "ADBEVideoHeight", "ADBEVideoFPS", "ADBEVideoCodec",
+    "ADBEVideoQuality", "ADBEAudioRatePerSecond", "ADBEAudioBitrate",
+)
+PRPROJ_XML_TOKEN_RE = re.compile(
+    r"<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<![^>]*>|"
+    r"<(/?)([A-Za-z_][\w:.-]*)\b[^>]*?>",
+    re.S,
+)
+
+
+def _prproj_local_name(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def _prproj_is_omitted_tag(tag):
+    return (
+        tag in PRPROJ_OMIT_TAGS
+        or tag.endswith("Column")
+        or tag.startswith("Column.")
+    )
+
+
+def _prproj_number(value):
+    try:
+        number = float(str(value).strip())
+        return number if abs(number) <= 9e16 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _prproj_fmt_number(value, decimals=3):
+    return f"{value:.{decimals}f}".rstrip("0").rstrip(".")
+
+
+def _prproj_fps(value):
+    ticks = _prproj_number(value)
+    if ticks is None or ticks == 0:
+        return None
+    return f"{_prproj_fmt_number(PRPROJ_TICKS_PER_SECOND / ticks)} fps"
+
+
+def _prproj_seconds(value):
+    ticks = _prproj_number(value)
+    if ticks is None:
+        return None
+    return f"{ticks / PRPROJ_TICKS_PER_SECOND:.2f} s"
+
+
+def _prproj_frame_size(value):
+    values = re.findall(r"[-+]?\d+(?:\.\d+)?", str(value or ""))
+    try:
+        numbers = [float(v) for v in values]
+        if len(numbers) == 4:
+            width, height = numbers[2] - numbers[0], numbers[3] - numbers[1]
+        elif len(numbers) == 2:
+            width, height = numbers
+        else:
+            return None
+        return f"{_prproj_fmt_number(width)} x {_prproj_fmt_number(height)}"
+    except (ValueError, OverflowError):
+        return None
+
+
+def _prproj_name_looks_like_file(value):
+    return "/" in value or "\\" in value or bool(re.search(r"\.[A-Za-z0-9]{1,8}$", value))
+
+
+def _prproj_summary(source):
+    item_names = []
+    media_values = []
+    media_rates = []
+    sequences = []
+    component_names = Counter()
+    match_display_names = Counter()
+    all_names = set()
+    tag_counts = Counter()
+    preset_text = []
+    stack = []
+    sequence_stack = []
+
+    source.seek(0)
+    for event, elem in ET.iterparse(source, events=("start", "end")):
+        tag = _prproj_local_name(elem.tag)
+        if event == "start":
+            if not any(_prproj_is_omitted_tag(parent) for parent in stack) and not _prproj_is_omitted_tag(tag):
+                tag_counts[tag] += 1
+            stack.append(tag)
+            if tag == "Sequence":
+                sequence_stack.append({"name": "", "frames": [], "rates": [], "times": []})
+            continue
+
+        value = (elem.text or "").strip()
+        parent = stack[-2] if len(stack) > 1 else ""
+        current_sequence = sequence_stack[-1] if sequence_stack else None
+        if tag == "Name" and value:
+            all_names.add(value)
+            if parent in PRPROJ_ITEM_TAGS:
+                item_names.append((parent, value))
+            if parent == "Sequence" and current_sequence is not None:
+                current_sequence["name"] = value
+            if parent == "SubClip":
+                media_values.append(value)
+            if parent in {"VideoComponentParam", "AudioComponentParam"}:
+                component_names[value] += 1
+        elif tag in {"ActualMediaFilePath", "FilePath", "RelativePath", "Title"} and value:
+            if _prproj_name_looks_like_file(value):
+                media_values.append(value)
+        elif tag == "ClipName" and value and "ClipLoggingInfo" in stack[:-1]:
+            media_values.append(value)
+            all_names.add(value)
+        elif tag in {"MatchName", "DisplayName"} and value:
+            match_display_names[value] += 1
+            all_names.add(value)
+        elif tag in {"MediaFrameRate", "FrameRate"} and value:
+            fps = _prproj_fps(value)
+            if fps:
+                media_rates.append(fps)
+                if current_sequence is not None:
+                    current_sequence["rates"].append(fps)
+        elif tag in {"FrameRect", "VideoFrameRect"} and current_sequence is not None:
+            size = _prproj_frame_size(value)
+            if size:
+                current_sequence["frames"].append((tag, size))
+        elif tag in {"OriginalDuration", "InPoint", "OutPoint"} and current_sequence is not None:
+            seconds = _prproj_seconds(value)
+            if seconds:
+                current_sequence["times"].append((tag, seconds))
+        elif tag in {"Start", "End"} and current_sequence is not None and any(
+            item.endswith("TrackItem") for item in stack[:-1]
+        ):
+            seconds = _prproj_seconds(value)
+            if seconds:
+                current_sequence["times"].append((tag, seconds))
+        elif tag == "ExportSettings.ExportedPreset.SaveAsFile" and value:
+            preset_text.append(value)
+
+        if tag == "Sequence" and sequence_stack:
+            sequences.append(sequence_stack.pop())
+        elem.clear()
+        stack.pop()
+
+    sections = []
+    if item_names:
+        sections.append("## Projekt-Struktur\n\n" + "\n".join(
+            f"- {tag}: {name}" for tag, name in item_names
+        ))
+    media_unique = list(dict.fromkeys(media_values))
+    if media_unique or media_rates:
+        lines = [f"- {value}" for value in media_unique]
+        lines.extend(f"- MediaFrameRate: {rate}" for rate in dict.fromkeys(media_rates))
+        sections.append("## Medien\n\n" + "\n".join(lines))
+    if sequences:
+        lines = []
+        for index, sequence in enumerate(sequences, 1):
+            title = sequence["name"] or f"Sequenz {index}"
+            lines.append(f"- **{title}**")
+            lines.extend(f"  - {tag}: {size}" for tag, size in dict.fromkeys(sequence["frames"]))
+            lines.extend(f"  - Bildrate: {rate}" for rate in dict.fromkeys(sequence["rates"]))
+            lines.extend(f"  - {tag}: {seconds}" for tag, seconds in sequence["times"])
+        sections.append("## Sequenzen\n\n" + "\n".join(lines))
+
+    if component_names or match_display_names or all_names:
+        lines = []
+        if component_names:
+            lines.append("Komponenten:")
+            lines.extend(f"- {name} x{count}" for name, count in sorted(component_names.items()))
+        if match_display_names:
+            lines.append("MatchName / DisplayName:")
+            lines.extend(f"- {name} x{count}" for name, count in sorted(match_display_names.items()))
+        lines.extend(("", "| Effektname | Ergebnis |", "|---|---|"))
+        for effect in PRPROJ_EFFECT_NAMES:
+            found = any(effect.casefold() in name.casefold() for name in all_names)
+            lines.append(f"| {effect} | {'Gefunden' if found else 'Nicht gefunden'} |")
+        sections.append("## Effekte und Komponenten\n\n" + "\n".join(lines).strip())
+
+    if preset_text:
+        preset_lines = _prproj_export_summary(preset_text[0])
+        if preset_lines:
+            sections.append("## Export-Preset (eingebettet)\n\n" + "\n".join(
+                f"- {line}" for line in preset_lines
+            ))
+    if tag_counts:
+        sections.append("## Tag-Statistik\n\n" + "\n".join(
+            f"- {tag}: {count}" for tag, count in tag_counts.most_common(25)
+        ))
+    return "\n\n".join(sections)
+
+
+def _prproj_export_summary(preset_text):
+    try:
+        preset = ET.fromstring(preset_text)
+    except ET.ParseError:
+        return []
+    params = {}
+    for elem in preset.iter():
+        if _prproj_local_name(elem.tag) != "ExporterParam":
+            continue
+        children = {_prproj_local_name(child.tag): (child.text or "").strip() for child in elem}
+        identifier = elem.attrib.get("ParamIdentifier") or children.get("ParamIdentifier")
+        if identifier:
+            params[identifier] = {
+                "value": elem.attrib.get("ParamValue") or children.get("ParamValue") or (elem.text or "").strip(),
+                "aux": elem.attrib.get("ParamAuxValue") or children.get("ParamAuxValue", ""),
+            }
+    labels = {
+        "ADBEVideoWidth": "ADBEVideoWidth",
+        "ADBEVideoHeight": "ADBEVideoHeight",
+        "ADBEVideoFPS": "ADBEVideoFPS",
+        "ADBEVideoCodec": "ADBEVideoCodec",
+        "ADBEVideoQuality": "ADBEVideoQuality",
+        "ADBEAudioRatePerSecond": "ADBEAudioRatePerSecond",
+        "ADBEAudioBitrate": "ADBEAudioBitrate",
+    }
+    lines = []
+    for identifier in PRPROJ_EXPORT_PARAMS:
+        param = params.get(identifier)
+        if not param:
+            continue
+        value = param["value"]
+        if identifier == "ADBEVideoFPS":
+            value = _prproj_fps(value) or value
+        if value:
+            lines.append(f"{labels[identifier]}: {value}")
+    audio_codec = params.get("ADBEAudioCodec", {}).get("aux")
+    if audio_codec:
+        lines.append(f"ADBEAudioCodec ParamAuxValue: {audio_codec}")
+    for filters in preset.iter():
+        if _prproj_local_name(filters.tag) != "StandardFilters":
+            continue
+        for elem in filters.iter():
+            if _prproj_local_name(elem.tag) == "UseMaximumRenderQuality":
+                value = (elem.text or "").strip()
+                if value:
+                    lines.append(f"UseMaximumRenderQuality: {value}")
+    return lines
+
+
+def _prproj_filter_xml(text):
+    pieces = []
+    position = 0
+    skip_start = None
+    skip_depth = 0
+    skip_tag = ""
+    for match in PRPROJ_XML_TOKEN_RE.finditer(text):
+        if skip_start is None:
+            if match.group(2) is None or match.group(1):
+                continue
+            tag = match.group(2)
+            local_tag = tag.rsplit(":", 1)[-1]
+            if not _prproj_is_omitted_tag(local_tag):
+                continue
+            skip_start, skip_tag = match.start(), tag
+            skip_depth = 0 if match.group().rstrip().endswith("/>") else 1
+            if not skip_depth:
+                removed_bytes = len(text[skip_start:match.end()].encode("utf-8"))
+                pieces.append(text[position:skip_start])
+                pieces.append(f"<!-- omitted: {skip_tag}, {removed_bytes} bytes -->")
+                position = match.end()
+                skip_start = None
+        elif match.group(2) is not None:
+            if match.group(1):
+                skip_depth -= 1
+                if skip_depth == 0:
+                    removed_bytes = len(text[skip_start:match.end()].encode("utf-8"))
+                    pieces.append(text[position:skip_start])
+                    pieces.append(f"<!-- omitted: {skip_tag}, {removed_bytes} bytes -->")
+                    position = match.end()
+                    skip_start = None
+            elif not match.group().rstrip().endswith("/>"):
+                skip_depth += 1
+    if skip_start is None:
+        pieces.append(text[position:])
+        return "".join(pieces)
+    return text
+
+
+def _prproj_xml_block(text, truncated, filtered=True):
+    text = re.sub(r">\s*<", ">\n\n<", text)
+    fence = "`" * max(3, max([len(m.group()) + 1 for m in re.finditer(r"`+", text)] or [3]))
+    note = "\n\n*(XML gekuerzt; das vollstaendige Original liegt in `Originale/`.)*" if truncated else ""
+    heading = "## XML (gefiltert)\n\n" if filtered else ""
+    return f"{heading}{fence}xml\n{text}\n{fence}{note}"
+
+
 def process_prproj(path: Path):
     with open(path, "rb") as f:
         if f.read(2) != b"\x1f\x8b":
             return None, "Kein gzip-XML (.prproj) - Original beigelegt", "hint"
-    with gzip.open(path, "rb") as f:
-        raw = f.read(MAX_PRPROJ_XML_BYTES + 1)
-    truncated = len(raw) > MAX_PRPROJ_XML_BYTES
-    text = raw[:MAX_PRPROJ_XML_BYTES].decode("utf-8", errors="replace")
-    text = re.sub(r">\s*<", ">\n\n<", text)
-    fence = "`" * max(3, max([len(m.group()) + 1 for m in re.finditer(r"`+", text)] or [3]))
-    note = "\n\n*(XML gekuerzt; das vollstaendige Original liegt in `Originale/`.)*" if truncated else ""
-    status = "OK (Premiere-Projekt, XML, gekuerzt)" if truncated else "OK (Premiere-Projekt, XML)"
-    return f"{fence}xml\n{text}\n{fence}{note}", status, "hint" if truncated else "ok"
+    with tempfile.TemporaryFile() as expanded:
+        total = 0
+        gzip_error = False
+        try:
+            with gzip.open(path, "rb") as source:
+                while total < MAX_PRPROJ_PARSE_BYTES:
+                    chunk = source.read(min(1024 * 1024, MAX_PRPROJ_PARSE_BYTES - total))
+                    if not chunk:
+                        break
+                    expanded.write(chunk)
+                    total += len(chunk)
+        except (EOFError, OSError, zlib.error):
+            gzip_error = True
+
+        try:
+            if gzip_error:
+                raise OSError("Unvollstaendiger gzip-Datenstrom")
+            summary = _prproj_summary(expanded)
+            expanded.seek(0)
+            raw_text = expanded.read().decode("utf-8", errors="replace")
+            filtered = _prproj_filter_xml(raw_text)
+            filtered_bytes = filtered.encode("utf-8")
+            truncated = len(filtered_bytes) > MAX_PRPROJ_XML_BYTES
+            appendix = filtered_bytes[:MAX_PRPROJ_XML_BYTES].decode("utf-8", errors="replace")
+            xml_block = _prproj_xml_block(appendix, truncated)
+            content = (summary + "\n\n" if summary else "") + xml_block
+            status = "OK (Premiere-Projekt, Zusammenfassung + XML"
+            if truncated:
+                status += ", gekuerzt"
+            return content, status + ")", "ok"
+        except (ET.ParseError, EOFError, OSError, zlib.error):
+            expanded.seek(0)
+            raw = expanded.read(MAX_PRPROJ_XML_BYTES + 1)
+            truncated = len(raw) > MAX_PRPROJ_XML_BYTES
+            text = raw[:MAX_PRPROJ_XML_BYTES].decode("utf-8", errors="replace")
+            return _prproj_xml_block(text, truncated, filtered=False), "OK (Premiere-Projekt, XML, Fallback)", "hint"
 
 
 def process_docx(path: Path):

@@ -36,7 +36,7 @@ Wer **Perplexity Spaces** fürs Studium nutzt, kennt das Problem nach einem eCam
 | Verschachtelte `.zip`, `.tar.gz`, doppelte `(1).zip` | Rekursiv entpackt, sauber in je eine `.md`-Datei gebündelt |
 | `.DS_Store`, `__MACOSX/._*`, doppelte Bilder | Automatisch gefiltert & dedupliziert |
 | Folien mit eingebetteten Code-Screenshots | Textlayer + lokale Apple-Vision-OCR + Tabellen |
-| Adobe-Premiere-Pro-Dateien (`.prproj`) | Als lesbares XML extrahiert; vollständiges Original in `Originale/` |
+| Adobe-Premiere-Pro-Dateien (`.prproj`) | Lesbare Projektzusammenfassung (Bins, Clips, Sequenzen, Effekte, Export-Preset) plus gefiltertes XML; vollständiges Original in `Originale/` |
 | `.fig`, `.woff2`, kaputte/verschlüsselte Dateien | Unverändert & SHA-256-geprüft in `Originale/` |
 | Hänger bei großen oder kaputten Dateien | Isolierte Worker-Prozesse mit festem Zeitlimit |
 | Manuelles Aufräumen nach dem Upload | 1-Klick-Button **„Hochgeladen → Löschen“** (ab in den Papierkorb) |

@@ -17,6 +17,7 @@ MAX_ARCHIVE_FILES = 3000
 MAX_ARCHIVE_BYTES = 1_500_000_000
 MAX_MD_BYTES = 650_000
 MAX_CONVERT_BYTES = 100_000_000
+MAX_PRPROJ_XML_BYTES = 1_500_000
 MAX_XLSX_ROWS = 2000
 MAX_EMBEDDED_OCR = 25
 MAX_IMAGE_COPIES = 200
@@ -413,6 +414,21 @@ def process_fig(path: Path, ctx: dict):
     return "\n\n".join(parts) or None, f"OK (Figma, {count} Texte)", "ok" if count else "hint"
 
 
+def process_prproj(path: Path):
+    with open(path, "rb") as f:
+        if f.read(2) != b"\x1f\x8b":
+            return None, "Kein gzip-XML (.prproj) - Original beigelegt", "hint"
+    with gzip.open(path, "rb") as f:
+        raw = f.read(MAX_PRPROJ_XML_BYTES + 1)
+    truncated = len(raw) > MAX_PRPROJ_XML_BYTES
+    text = raw[:MAX_PRPROJ_XML_BYTES].decode("utf-8", errors="replace")
+    text = re.sub(r">\s*<", ">\n\n<", text)
+    fence = "`" * max(3, max([len(m.group()) + 1 for m in re.finditer(r"`+", text)] or [3]))
+    note = "\n\n*(XML gekuerzt; das vollstaendige Original liegt in `Originale/`.)*" if truncated else ""
+    status = "OK (Premiere-Projekt, XML, gekuerzt)" if truncated else "OK (Premiere-Projekt, XML)"
+    return f"{fence}xml\n{text}\n{fence}{note}", status, "hint" if truncated else "ok"
+
+
 def process_docx(path: Path):
     if DocxDocument is None: return None, "FEHLER (python-docx fehlt)", "error"
     doc = DocxDocument(str(path))
@@ -517,6 +533,7 @@ def worker_convert(req: dict) -> dict:
     elif ext in {".csv", ".tsv"}: content, status, cat = process_csv(p)
     elif ext == ".ipynb": content, status, cat = process_ipynb(p)
     elif ext == ".fig" and zipfile.is_zipfile(p): content, status, cat = process_fig(p, ctx); keep = True
+    elif ext == ".prproj": content, status, cat = process_prproj(p); keep = True
     elif ext in IMG_EXTS: content, status, cat = describe_and_copy_image(p, ctx)
     elif ext in CODE_LANG or ext in PLAIN_TEXT_EXTS:
         text = read_text(p)

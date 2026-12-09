@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import io, os, sys, shutil, zipfile, tempfile
+import gzip, io, os, sys, shutil, zipfile, tempfile
 from pathlib import Path
 import spacedrop_core as sd
 
@@ -17,6 +17,8 @@ def main():
         (src / "real.php").write_text("<?php echo 'hi'; ?>", encoding="utf-8")
         (src / "page.html").write_text("<!doctype html><html><head><title>My Page</title></head><body><p>Login</p></body></html>", encoding="utf-8")
         (src / "__init__.py").write_text("", encoding="utf-8")
+        with gzip.open(src / "Test.prproj", "wb") as f:
+            f.write(b"<PremiereData><Clip/></PremiereData>")
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as z:
             z.writestr("style.css", "body{color:teal}")
@@ -31,6 +33,10 @@ def main():
         assert (out / "00_UEBERSICHT.md").exists() and (out / "Code.md").exists()
         assert (out / "Originale" / "font.woff2").read_bytes() == b"\x00\x01\x02\x03"
         assert (out / "Originale" / "broken.zip").read_bytes() == b"not a zip"
+        assert (out / "Test.md").exists()
+        premiere = (out / "Test.md").read_text(encoding="utf-8")
+        assert "<PremiereData>" in premiere and "INHALT FEHLT" not in premiere
+        assert (out / "Originale" / "Test.prproj").exists()
         assert not (out / "Originale" / "index.html").exists()
         assert not any(".DS_Store" in str(p) or "._" in p.name for p in out.rglob("*"))
         locked = (out / "Locked.md").read_text(encoding="utf-8")

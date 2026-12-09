@@ -92,6 +92,7 @@ def main():
         assert "## XML (gefiltert, vollstaendig)" in premiere
         timeline = premiere.split("## Timeline (aufgeloest)", 1)[1].split("## Effekte und Komponenten", 1)[0]
         assert "Ultra Key" in timeline and "Cross Dissolve" in timeline
+        assert "Video-Track" in timeline and "Audio-Track" in timeline
         assert "| Cross Dissolve | Gefunden |" in premiere
         assert (out / "Originale" / "Test.prproj").exists()
         assert not (out / "Originale" / "index.html").exists()

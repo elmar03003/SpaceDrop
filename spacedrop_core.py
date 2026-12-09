@@ -708,7 +708,10 @@ def _prproj_timeline(index):
         for track_number, (track, items) in enumerate(tracks, 1):
             track_tag = track["tag"] if track else "Track"
             lower_tag = track_tag.casefold()
-            kind = "Video" if "video" in lower_tag else "Audio" if "audio" in lower_tag else "Track"
+            item_tags = [item["tag"].casefold() for item in items]
+            kind = ("Video" if "video" in lower_tag or any("video" in tag for tag in item_tags)
+                    else "Audio" if "audio" in lower_tag or any("audio" in tag for tag in item_tags)
+                    else "Track")
             track_index = track.get("index") if track else ""
             if not track_index and track:
                 track_index = next((value for tag, value in track.get("values", ()) if tag == "Index"), "")

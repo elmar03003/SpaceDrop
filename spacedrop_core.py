@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SpaceDrop 1.0 - Drag & Drop macOS converter for Perplexity Spaces."""
 import os, sys, re, io, csv, json, stat, time, zlib, gzip, bz2, lzma, shutil, signal
-import hashlib, tarfile, zipfile, tempfile, subprocess, unicodedata
+import hashlib, tarfile, zipfile, tempfile, subprocess, unicodedata, math
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from collections import Counter, defaultdict
@@ -417,6 +417,7 @@ def process_fig(path: Path, ctx: dict):
 
 
 PRPROJ_TICKS_PER_SECOND = 254016000000
+MAX_PRPROJ_INDEX_REFS = 250_000
 PRPROJ_ITEM_TAGS = {"BinProjectItem", "ClipProjectItem", "MasterClip", "Sequence"}
 PRPROJ_OMIT_TAGS = {
     "ProjectViewState", "ProjectViewStates", "ProjectViewState.List", "ColumnList",
@@ -425,7 +426,7 @@ PRPROJ_OMIT_TAGS = {
 PRPROJ_EFFECT_SEARCHES = (
     ("Ultra Key", ("Ultra Key", "Ultra-Key")),
     ("Warp Stabilizer", ("Warp Stabilizer", "Warp-Stabilisierung", "Warp Stabilisierung")),
-    ("Lumetri", ("Lumetri", "Belichtung")),
+    ("Lumetri", ("Lumetri",)),
     ("Cross Dissolve", ("Cross Dissolve", "Weiche Blende", "AE_Impact_Dissolve")),
     ("Dip to Black/White", ("Dip to", "Abblenden", "Aufblenden")),
     ("Remix", ("Remix", "Neu mischen")),
@@ -442,12 +443,27 @@ PRPROJ_EXPORT_PARAMS = (
 PRPROJ_NAME_MAP = (
     ("weiche blende", "Cross Dissolve"),
     ("ae_impact_dissolve", "Cross Dissolve"),
-    ("ae.adbe motion", "Motion"),
-    ("bewegung", "Motion"),
+    ("ae.ae_impact_text_animator", "Text-Animator"),
+    ("text animator", "Text-Animator"),
+    ("ae.adbe color and contrast", "Farbe und Kontrast"),
+    ("color and contrast", "Farbe und Kontrast"),
+    ("ae.adbe color shift", "Farbverschiebung"),
+    ("color shift", "Farbverschiebung"),
+    ("ae.adbe color texture", "Textur"),
+    ("color texture", "Textur"),
+    ("ae.adbe unsharp mask", "Unsharp Mask/Unscharf maskieren"),
+    ("unsharp mask", "Unsharp Mask/Unscharf maskieren"),
+    ("ae.adbe capsule", "Capsule"),
+    ("ae.adbe text", "Text"),
+    ("ae.adbe motion", "Motion/Bewegung"),
+    ("bewegung", "Motion/Bewegung"),
+    ("opacity", "Opacity/Deckkraft"),
+    ("deckkraft", "Opacity/Deckkraft"),
     ("konstante leistung", "Constant Power"),
     ("ultra-key", "Ultra Key"),
     ("ultra key", "Ultra Key"),
     ("unscharf maskieren", "Unsharp Mask"),
+    ("constant power", "Constant Power"),
     ("warp-stabilisierung", "Warp Stabilizer"),
     ("warp stabilisierung", "Warp Stabilizer"),
     ("warp stabilizer", "Warp Stabilizer"),
@@ -489,9 +505,13 @@ def _prproj_fmt_number(value, decimals=3):
 
 def _prproj_fps(value):
     ticks = _prproj_number(value)
-    if ticks is None or ticks == 0:
+    if ticks is None or ticks <= 0:
         return None
-    return f"{_prproj_fmt_number(PRPROJ_TICKS_PER_SECOND / ticks)} fps"
+    fps = PRPROJ_TICKS_PER_SECOND / ticks
+    if not any(abs(fps - known) < 0.02 for known in
+               (23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60)):
+        return None
+    return f"{_prproj_fmt_number(fps)} fps"
 
 
 def _prproj_seconds(value):
@@ -505,6 +525,8 @@ def _prproj_frame_size(value):
     values = re.findall(r"[-+]?\d+(?:\.\d+)?", str(value or ""))
     try:
         numbers = [float(v) for v in values]
+        if any(not math.isfinite(number) or abs(number) > 9e16 for number in numbers):
+            return None
         if len(numbers) == 4:
             width, height = numbers[2] - numbers[0], numbers[3] - numbers[1]
         elif len(numbers) == 2:
@@ -520,52 +542,109 @@ def _prproj_name_looks_like_file(value):
     return "/" in value or "\\" in value or bool(re.search(r"\.[A-Za-z0-9]{1,8}$", value))
 
 
-def _prproj_build_index(source):
+def _prproj_build_index(source, allow_partial=False):
     source.seek(0)
     by_id, by_uid = {}, {}
     tag_counts = Counter()
     track_tags = Counter()
-    all_names = set()
     stored_text = 0
+    stored_refs = 0
+    dropped_refs = 0
     object_count = 0
     element_stack = []
     active = []
-    for event, elem in ET.iterparse(source, events=("start", "end")):
+    records = []
+    records_by_parent = {}
+    events = iter(ET.iterparse(source, events=("start", "end")))
+    partial_parse = False
+    while True:
+        try:
+            event, elem = next(events)
+        except StopIteration:
+            break
+        except ET.ParseError:
+            if not allow_partial:
+                raise
+            partial_parse = True
+            break
         tag = _prproj_local_name(elem.tag)
         if event == "start":
             element_stack.append(tag)
             attrs = elem.attrib
-            if tag.endswith("TrackItem") or tag.endswith("TransitionItem"):
+            is_track_item = (tag.endswith("TrackItem")
+                             and (("ObjectID" in attrs or "ObjectUID" in attrs)
+                                  or not any(ref in attrs for ref in ("ObjectRef", "ObjectURef"))))
+            if is_track_item:
                 track_tags[tag] += 1
-            if "ObjectID" in attrs or "ObjectUID" in attrs:
+            if ("ObjectID" in attrs or "ObjectUID" in attrs or is_track_item
+                    or (tag == "Marker" and not any(ref in attrs for ref in ("ObjectRef", "ObjectURef")))
+                    or (tag in {"Sequence", "MasterClip", "SubClip"}
+                        and not any(ref in attrs for ref in ("ObjectRef", "ObjectURef")))):
+                sequence_ancestor = next(
+                    (record for record in reversed(active) if record["tag"] == "Sequence"), None
+                )
+                parent = active[-1] if active else None
+                object_id, object_uid = attrs.get("ObjectID"), attrs.get("ObjectUID")
                 active.append({
-                    "tag": tag, "object_id": attrs.get("ObjectID"),
-                    "object_uid": attrs.get("ObjectUID"), "index": attrs.get("Index", ""),
+                    "tag": tag, "object_id": object_id,
+                    "object_uid": object_uid, "index": attrs.get("Index", ""),
                     "values": [], "children": [], "refs": [],
                     "name": "", "clip_name": "", "_depth": len(element_stack),
-                    "keyframe_count": 0,
+                    "keyframe_count": 0, "xml_parent_tag": element_stack[-1] if element_stack else "",
+                    "sequence_id": (_prproj_identity(sequence_ancestor) if sequence_ancestor else
+                                    (object_id or object_uid if tag == "Sequence" else "")),
+                    "xml_parent_identity": _prproj_identity(parent) if parent else "",
+                    "clip_owner": next((record.get("name") for record in reversed(active)
+                                        if record["tag"] in {"MasterClip", "SubClip", "ClipProjectItem"}
+                                        and record.get("name")), ""),
                 })
-            for record in active:
-                if tag == "Keyframe":
-                    record["keyframe_count"] += 1
+            if tag == "Keyframe":
+                keyframe_owner = next((record for record in reversed(active)
+                                       if record["tag"] in PRPROJ_COMPONENT_PARAM_TAGS
+                                       or record["tag"].endswith("ComponentParam")), None)
+                if keyframe_owner:
+                    keyframe_owner["keyframe_count"] += 1
+            if active:
+                record = active[-1]
                 for attr in ("ObjectRef", "ObjectURef"):
                     if attrs.get(attr):
-                        record["refs"].append((tag, attr, attrs[attr]))
+                        if stored_refs < MAX_PRPROJ_INDEX_REFS and len(record["refs"]) < 5000:
+                            relative_length = len(element_stack) - record["_depth"]
+                            if relative_length <= 2:
+                                ref_path = tuple(element_stack[record["_depth"]:])
+                            else:
+                                relevant = []
+                                for path_index in range(record["_depth"] + 1, len(element_stack) - 1):
+                                    path_tag = element_stack[path_index]
+                                    if (path_tag in {"TrackGroups", "VideoTracks", "AudioTracks", "Tracks"}
+                                            or path_tag in PRPROJ_TRACK_GROUP_TAGS
+                                            or path_tag in PRPROJ_ITEM_CONTAINER_TAGS
+                                            or path_tag.endswith("Items")
+                                            or path_tag.endswith("ItemList")):
+                                        relevant.append(path_tag)
+                                ref_path = tuple(
+                                    [element_stack[record["_depth"]]] + relevant[-8:]
+                                    + ["...", element_stack[-1]]
+                                )
+                            record["refs"].append((tag, attr, attrs[attr], ref_path))
+                            stored_refs += 1
+                        else:
+                            dropped_refs += 1
             continue
 
         value = (elem.text or "").strip()
         depth = len(element_stack)
-        for record in active:
-            if depth == record["_depth"] + 1 and not value:
-                record["children"].append((tag, ""))
-            if value and stored_text < 50_000_000:
+        if active:
+            record = active[-1]
+            if (record["tag"] == "Sequence" or record["tag"].endswith("TrackItem")):
+                if depth == record["_depth"] + 1 and len(record["children"]) < 100:
+                    record["children"].append((tag, value[:120]))
+            if value and len(record["values"]) < 5000 and stored_text < 50_000_000:
                 short = value[:2048]
                 amount = len(short.encode("utf-8"))
                 if stored_text + amount <= 50_000_000:
                     record["values"].append((tag, short))
                     stored_text += amount
-                    if depth == record["_depth"] + 1:
-                        record["children"].append((tag, short))
                     if tag == "Name" and not record["name"]:
                         record["name"] = short
                     elif tag == "ClipName" and not record["clip_name"]:
@@ -575,52 +654,41 @@ def _prproj_build_index(source):
             object_count += 1
             record.pop("_depth", None)
             record["name"] = record["name"] or record["clip_name"]
-            for value_tag, text in record["values"]:
-                if value_tag in {"Name", "ClipName", "MatchName", "DisplayName"} and text:
-                    all_names.add(text)
             tag_counts[tag] += 1
+            records.append(record)
+            if record["xml_parent_identity"]:
+                records_by_parent.setdefault(record["xml_parent_identity"], []).append(record)
             if record["object_id"]:
                 by_id[record["object_id"]] = record
             if record["object_uid"]:
                 by_uid[record["object_uid"]] = record
         elem.clear()
         element_stack.pop()
+    if partial_parse:
+        for record in active:
+            object_count += 1
+            record["partial"] = True
+            record.pop("_depth", None)
+            record["name"] = record["name"] or record["clip_name"]
+            tag_counts[record["tag"]] += 1
+            records.append(record)
+            if record["xml_parent_identity"]:
+                records_by_parent.setdefault(record["xml_parent_identity"], []).append(record)
+            if record["object_id"]:
+                by_id[record["object_id"]] = record
+            if record["object_uid"]:
+                by_uid[record["object_uid"]] = record
     return {
         "by_id": by_id, "by_uid": by_uid, "tag_counts": tag_counts,
-        "track_tags": track_tags, "all_names": all_names,
+        "track_tags": track_tags,
         "object_count": object_count, "stored_text": stored_text,
+        "records": records, "records_by_parent": records_by_parent,
+        "stored_refs": stored_refs, "dropped_refs": dropped_refs,
     }
 
 
 def _prproj_lookup(index, ref_type, value):
     return (index["by_id"] if ref_type == "ObjectRef" else index["by_uid"]).get(value)
-
-
-def _prproj_record_refs(record):
-    return record.get("refs", ())
-
-
-def _prproj_linked(root, index, max_depth=12):
-    records, visited, unresolved = [], set(), 0
-
-    def visit(record, depth):
-        nonlocal unresolved
-        if record is None or depth > max_depth:
-            return
-        identity = record.get("object_id") or record.get("object_uid") or id(record)
-        if identity in visited:
-            return
-        visited.add(identity)
-        records.append(record)
-        for _, ref_type, value in _prproj_record_refs(record):
-            target = _prproj_lookup(index, ref_type, value)
-            if target is None:
-                unresolved += 1
-            else:
-                visit(target, depth + 1)
-
-    visit(root, 0)
-    return records, unresolved
 
 
 def _prproj_record_values(record, tag):
@@ -637,169 +705,475 @@ def _prproj_mapped_name(value):
     for alias, english in PRPROJ_NAME_MAP:
         if alias in folded:
             return english
-    if "belichtung" in folded:
-        return "Lumetri Color (Belichtung)"
     return value
 
 
-def _prproj_timeline(index):
-    sequences = [record for record in index["by_id"].values() if record["tag"] == "Sequence"]
-    sequences.extend(record for uid, record in index["by_uid"].items()
-                     if record["tag"] == "Sequence" and record not in sequences)
-    lines = []
-    for seq_no, sequence in enumerate(sequences, 1):
-        title = sequence.get("name") or f"Sequenz {seq_no}"
-        linked, _ = _prproj_linked(sequence, index)
-        seq_values = list(sequence.get("values", ()))
-        for record in linked:
-            if record is not sequence:
-                seq_values.extend(record.get("values", ()))
-        rates = [value for tag, value in seq_values if tag in {"MediaFrameRate", "FrameRate"}]
-        fps = None
-        for rate in rates:
-            try:
-                ticks = float(rate)
-                if ticks and abs(ticks) <= 9e16:
-                    fps = PRPROJ_TICKS_PER_SECOND / ticks
-                    break
-            except (TypeError, ValueError, OverflowError):
+PRPROJ_TRACK_TAGS = {"Track", "VideoTrack", "AudioTrack", "VideoClipTrack", "AudioClipTrack"}
+PRPROJ_TRACK_GROUP_TAGS = {"TrackGroup", "VideoTrackGroup", "AudioTrackGroup"}
+PRPROJ_ITEM_CONTAINER_TAGS = {
+    "TrackItems", "VideoTrackItems", "AudioTrackItems", "ClipItems",
+    "TransitionItems", "TrackItemList",
+}
+PRPROJ_COMPONENT_TAGS = {"Component", "VideoComponent", "AudioComponent"}
+PRPROJ_COMPONENT_PARAM_TAGS = {"ComponentParam", "VideoComponentParam", "AudioComponentParam"}
+PRPROJ_SEQUENCE_RATES = (23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60)
+
+
+def _prproj_identity(record):
+    return record.get("object_id") or record.get("object_uid") or f"record:{id(record)}"
+
+
+def _prproj_track_kind(record, context=""):
+    value = (record.get("tag", "") + " " + context).casefold()
+    return "Video" if "video" in value else "Audio" if "audio" in value else ""
+
+
+def _prproj_ref_path(ref):
+    return ref[3] if len(ref) > 3 else ()
+
+
+def _prproj_track_ref_is_structural(ref):
+    path = _prproj_ref_path(ref)
+    if len(path) <= 2:
+        return True
+    return any(tag in {"TrackGroups", "VideoTracks", "AudioTracks", "Tracks", "TrackGroup"}
+               for tag in path[1:])
+
+
+def _prproj_item_ref_is_structural(ref):
+    path = _prproj_ref_path(ref)
+    if len(path) <= 2:
+        return True
+    for tag in path[1:]:
+        if (tag in PRPROJ_ITEM_CONTAINER_TAGS or tag.endswith("Items")
+                or tag.endswith("ItemList") or tag in {"Items", "SubItems"}):
+            return True
+    return False
+
+
+def _prproj_sequence_tracks(sequence, index):
+    tracks = []
+    seen_groups = set()
+    seen_tracks = set()
+    fallback_tracks = []
+    seen_fallbacks = set()
+
+    def add_fallback(track):
+        identity = _prproj_identity(track)
+        if identity not in seen_fallbacks:
+            seen_fallbacks.add(identity)
+            fallback_tracks.append(track)
+
+    def follow_group(group, inherited_kind):
+        identity = _prproj_identity(group)
+        if identity in seen_groups:
+            return
+        seen_groups.add(identity)
+        kind = _prproj_track_kind(group, inherited_kind) or inherited_kind
+        for ref in group.get("refs", ()):
+            if not _prproj_track_ref_is_structural(ref):
                 continue
-        frames = []
-        width = height = None
-        for tag, value in seq_values:
-            if tag in {"FrameRect", "VideoFrameRect", "FrameSize"}:
-                size = _prproj_frame_size(value)
-                if size:
-                    frames.append(size)
-            elif tag in {"FrameWidth", "Width"} and width is None:
-                width = _prproj_number(value)
-            elif tag in {"FrameHeight", "Height"} and height is None:
-                height = _prproj_number(value)
-        for record in linked:
-            values = record.get("values", ())
-            name = next((value for tag, value in values if tag == "Name"), "")
-            current = next((value for tag, value in values if tag == "CurrentValue"), "")
-            if name == "_ Sequence Width" and width is None:
-                width = _prproj_number(current)
-            elif name == "_ Sequence Height" and height is None:
-                height = _prproj_number(current)
-        if width is not None and height is not None:
-            frames.insert(0, f"{_prproj_fmt_number(width)} x {_prproj_fmt_number(height)}")
+            path = ref[3] if len(ref) > 3 else ()
+            context = " ".join(path)
+            target = _prproj_lookup(index, ref[1], ref[2])
+            if target is None:
+                continue
+            if target["tag"] in PRPROJ_TRACK_TAGS:
+                add_track(target, kind or _prproj_track_kind(target, context))
+            elif target["tag"] in PRPROJ_TRACK_GROUP_TAGS:
+                follow_group(target, kind or _prproj_track_kind(target, context))
+            elif target["tag"].endswith("Track"):
+                add_fallback(target)
+        for child in index["records_by_parent"].get(identity, ()):
+            if child["tag"] in PRPROJ_TRACK_TAGS:
+                add_track(child, kind or _prproj_track_kind(child))
+            elif child["tag"] in PRPROJ_TRACK_GROUP_TAGS:
+                follow_group(child, kind or _prproj_track_kind(child))
 
-        track_records = [record for record in linked
-                         if record["tag"].endswith("Track") or "TrackGroup" in record["tag"]]
-        item_records = [record for record in linked
-                        if record["tag"].endswith("TrackItem") or record["tag"].endswith("TransitionItem")]
-        tracks = []
-        for track in track_records:
-            contents, _ = _prproj_linked(track, index)
-            track_items = [record for record in contents if record["tag"].endswith("TrackItem")
-                           or record["tag"].endswith("TransitionItem")]
-            if track_items:
-                tracks.append((track, track_items))
-        if not tracks and item_records:
-            tracks = [(None, item_records)]
+    def add_track(track, kind):
+        identity = _prproj_identity(track)
+        if identity in seen_tracks:
+            return
+        seen_tracks.add(identity)
+        if not kind:
+            kind = _prproj_track_kind(track)
+        tracks.append((track, kind or "Track"))
 
-        lines.append(f"- **{title}**")
-        lines.append(f"  - Bildgroesse: {next(iter(dict.fromkeys(frames)), 'Bildgroesse nicht gefunden')}")
-        if fps:
+    for ref in sequence.get("refs", ()):
+        if not _prproj_track_ref_is_structural(ref):
+            continue
+        path = ref[3] if len(ref) > 3 else ()
+        context = " ".join(path)
+        target = _prproj_lookup(index, ref[1], ref[2])
+        if target is None:
+            continue
+        kind = _prproj_track_kind(target, context)
+        if target["tag"] in PRPROJ_TRACK_TAGS:
+            add_track(target, kind)
+        elif target["tag"] in PRPROJ_TRACK_GROUP_TAGS:
+            follow_group(target, kind)
+        elif target["tag"].endswith("Track"):
+            add_fallback(target)
+    for child in index["records_by_parent"].get(_prproj_identity(sequence), ()):
+        if child["tag"] in PRPROJ_TRACK_TAGS:
+            add_track(child, _prproj_track_kind(child))
+        elif child["tag"] in PRPROJ_TRACK_GROUP_TAGS:
+            follow_group(child, _prproj_track_kind(child))
+    if not tracks:
+        for fallback in fallback_tracks:
+            add_track(fallback, _prproj_track_kind(fallback))
+
+    assigned = set()
+    result = []
+    for track, kind in tracks:
+        items = []
+        candidates = []
+        for ref in track.get("refs", ()):
+            if not _prproj_item_ref_is_structural(ref):
+                continue
+            target = _prproj_lookup(index, ref[1], ref[2])
+            if target is None:
+                continue
+            if target["tag"].endswith("TrackItem"):
+                candidates.append(target)
+            elif target["tag"] in PRPROJ_ITEM_CONTAINER_TAGS:
+                for nested_ref in target.get("refs", ()):
+                    nested = _prproj_lookup(index, nested_ref[1], nested_ref[2])
+                    if nested is not None and nested["tag"].endswith("TrackItem"):
+                        candidates.append(nested)
+                candidates.extend(candidate for candidate in index["records_by_parent"].get(
+                    _prproj_identity(target), ()) if candidate["tag"].endswith("TrackItem"))
+        candidates.extend(candidate for candidate in index["records_by_parent"].get(
+            _prproj_identity(track), ()) if candidate["tag"].endswith("TrackItem"))
+        for target in candidates:
+            identity = _prproj_identity(target)
+            if identity in assigned:
+                continue
+            assigned.add(identity)
+            items.append(target)
+        result.append((track, kind, items))
+    return result, assigned
+
+
+def _prproj_sequence_size(sequence, index):
+    for tag, value in sequence.get("values", ()):
+        if tag in {"FrameRect", "VideoFrameRect", "FrameSize"}:
+            size = _prproj_frame_size(value)
+            if size:
+                return size
+    width = height = None
+    for tag, value in sequence.get("values", ()):
+        if tag in {"FrameWidth", "Width"} and width is None:
+            width = _prproj_number(value)
+        if tag in {"FrameHeight", "Height"} and height is None:
+            height = _prproj_number(value)
+    for ref in sequence.get("refs", ()):
+        target = _prproj_lookup(index, ref[1], ref[2])
+        if target is None:
+            continue
+        parameter_name = _prproj_record_first(target, "Name")
+        current = _prproj_number(_prproj_record_first(target, "CurrentValue"))
+        if parameter_name == "_ Sequence Width" and width is None:
+            width = current
+        elif parameter_name == "_ Sequence Height" and height is None:
+            height = current
+    if width is not None and height is not None:
+        return f"{_prproj_fmt_number(width)} x {_prproj_fmt_number(height)}"
+    return None
+
+
+def _prproj_item_linked(item, index):
+    allowed = set(PRPROJ_TRACK_ITEM_LINK_TAGS)
+    records, visited = [], set()
+
+    def visit(record, depth):
+        if record is None or depth > 12:
+            return
+        identity = _prproj_identity(record)
+        if identity in visited:
+            return
+        visited.add(identity)
+        if record is not item and (
+            record["tag"] in PRPROJ_TRACK_TAGS | PRPROJ_TRACK_GROUP_TAGS
+            or record["tag"] == "Sequence"
+            or record["tag"].endswith("TrackItem")
+        ):
+            return
+        records.append(record)
+        for ref in record.get("refs", ()):
+            target = _prproj_lookup(index, ref[1], ref[2])
+            if target is not None and (target["tag"] in allowed
+                                       or target["tag"] in PRPROJ_COMPONENT_TAGS
+                                       or target["tag"] in PRPROJ_COMPONENT_PARAM_TAGS
+                                       or target["tag"].endswith("Component")
+                                       or target["tag"].endswith("ComponentParam")):
+                visit(target, depth + 1)
+
+    visit(item, 0)
+    return records
+
+
+PRPROJ_TRACK_ITEM_LINK_TAGS = {
+    "ComponentChain", "SubClip", "MasterClip", "Clip", "VideoClip", "AudioClip",
+    "ClipProjectItem", "ClipLoggingInfo", "VideoMediaSource", "AudioMediaSource",
+    "MediaSource", "Media",
+}
+
+
+def _prproj_component_records(item, index):
+    return [record for record in _prproj_item_linked(item, index)
+            if record["tag"] in PRPROJ_COMPONENT_TAGS
+            or (record["tag"].endswith("Component") and not record["tag"].endswith("ComponentParam"))]
+
+
+def _prproj_component_label(component):
+    match_name = _prproj_record_first(component, "MatchName")
+    display_name = _prproj_record_first(component, "DisplayName")
+    fallback = _prproj_record_first(component, "Name")
+    mapped_match = _prproj_mapped_name(match_name) if match_name else ""
+    mapped_display = _prproj_mapped_name(display_name) if display_name else ""
+    if match_name and mapped_match != match_name:
+        return f"{mapped_match} [{match_name}]"
+    if display_name and mapped_display != display_name:
+        return f"{mapped_display} [{match_name}]" if match_name else mapped_display
+    return match_name or display_name or fallback
+
+
+def _prproj_component_parameters(component, index):
+    params, seen = [], set()
+    component_id = _prproj_identity(component)
+    for candidate in index["records_by_parent"].get(component_id, ()):
+        if (candidate["tag"] in PRPROJ_COMPONENT_PARAM_TAGS
+                or candidate["tag"].endswith("ComponentParam")):
+            if candidate.get("xml_parent_identity") == component_id:
+                identity = _prproj_identity(candidate)
+                seen.add(identity)
+                params.append(candidate)
+    for ref in component.get("refs", ()):
+        target = _prproj_lookup(index, ref[1], ref[2])
+        if target and (target["tag"] in PRPROJ_COMPONENT_PARAM_TAGS
+                       or target["tag"].endswith("ComponentParam")):
+            identity = _prproj_identity(target)
+            if identity not in seen:
+                seen.add(identity)
+                params.append(target)
+    return params
+
+
+def _prproj_component_details(component, index):
+    details = []
+    for param in _prproj_component_parameters(component, index):
+        name = _prproj_record_first(param, "Name") or param["tag"]
+        current = _prproj_record_first(param, "CurrentValue")
+        default = (_prproj_record_first(param, "DefaultValue")
+                   or _prproj_record_first(param, "StartValue")
+                   or _prproj_record_first(param, "Default"))
+        keyframes = param.get("keyframe_count", 0)
+        if keyframes:
+            details.append(f"{name}: {keyframes} Keyframes")
+        elif current:
+            current_number, default_number = _prproj_number(current), _prproj_number(default)
+            if default and ((current_number is not None and default_number is not None
+                             and current_number == default_number) or current == default):
+                continue
+            detail = current if default else f"{current} (Standard nicht bekannt)"
+            details.append(f"{name}: {detail}")
+    return details
+
+
+def _prproj_timeline(index):
+    sequences = [record for record in index["records"] if record["tag"] == "Sequence"]
+    lines = []
+    index["timeline_assignments"] = {}
+    index["sequence_tracks"] = {}
+    index["sequence_fps"] = {}
+    for sequence in sequences:
+        sequence_id = _prproj_identity(sequence)
+        name = sequence.get("name") or ""
+        uid = sequence.get("object_uid") or ""
+        title = name or f"(ohne Namen, ObjectUID {uid[:8] or 'nicht vorhanden'})"
+        tracks, assigned = _prproj_sequence_tracks(sequence, index)
+        index["timeline_assignments"][sequence_id] = assigned
+        index["sequence_tracks"][sequence_id] = tracks
+
+        sequence_values = sequence.get("values", ())
+        fps = None
+        for tag, value in sequence_values:
+            if tag in {"VideoFrameRate", "FrameRate", "MediaFrameRate", "TicksPerFrame"}:
+                ticks = _prproj_number(value)
+                if ticks:
+                    candidate = PRPROJ_TICKS_PER_SECOND / abs(ticks)
+                    if ticks > 0 and any(abs(candidate - known) < 0.02 for known in PRPROJ_SEQUENCE_RATES):
+                        fps = candidate
+                        break
+        if fps is None:
+            for track, kind, items in tracks:
+                if kind != "Video":
+                    continue
+                rate_values = list(track.get("values", ()))
+                rate_values.extend(value for item in items for value in item.get("values", ()))
+                for tag, value in rate_values:
+                    if tag not in {"VideoFrameRate", "FrameRate", "MediaFrameRate", "TicksPerFrame"}:
+                        continue
+                    ticks = _prproj_number(value)
+                    if ticks:
+                        candidate = PRPROJ_TICKS_PER_SECOND / abs(ticks)
+                        if ticks > 0 and any(abs(candidate - known) < 0.02 for known in PRPROJ_SEQUENCE_RATES):
+                            fps = candidate
+                            break
+                if fps is not None:
+                    break
+        index["sequence_fps"][sequence_id] = fps
+
+        frame_size = _prproj_sequence_size(sequence, index)
+        lines.append(f"- **{title}**" + (f" (ObjectUID {uid[:8]})" if name and uid else ""))
+        lines.append(f"  - Bildgroesse: {frame_size or 'Bildgroesse nicht gefunden'}")
+        if fps is not None:
             lines.append(f"  - Bildrate: {_prproj_fmt_number(fps)} fps")
+
+        normalized_tracks = []
+        for order, (track, kind, items) in enumerate(tracks):
+            raw_index = track.get("index") or _prproj_record_first(track, "Index")
+            parsed_index = _prproj_number(raw_index) if raw_index != "" else None
+            if parsed_index is not None and (parsed_index < 0 or not parsed_index.is_integer()):
+                parsed_index = None
+            normalized_tracks.append((kind, int(parsed_index) if parsed_index is not None else order,
+                                      track, items, parsed_index is not None))
+        type_order = {"Video": 0, "Audio": 1, "Track": 2}
+        normalized_tracks.sort(key=lambda row: (type_order.get(row[0], 3), row[1]))
         max_end = None
-        for track_number, (track, items) in enumerate(tracks, 1):
-            track_tag = track["tag"] if track else "Track"
-            lower_tag = track_tag.casefold()
-            item_tags = [item["tag"].casefold() for item in items]
-            kind = ("Video" if "video" in lower_tag or any("video" in tag for tag in item_tags)
-                    else "Audio" if "audio" in lower_tag or any("audio" in tag for tag in item_tags)
-                    else "Track")
-            track_index = track.get("index") if track else ""
-            if not track_index and track:
-                track_index = next((value for tag, value in track.get("values", ()) if tag == "Index"), "")
-            suffix = f" {track_index}" if track_index else f" {track_number}"
-            lines.append(f"  - {kind}-Track{suffix}")
+        for kind, fallback_index, track, items, has_index in normalized_tracks:
+            shown_index = fallback_index
+            label = (f"{kind}-Track {shown_index + 1} (Index {shown_index})"
+                     if has_index else f"{kind}-Track {shown_index + 1}")
+            lines.append(f"  - {label}")
+            def start_value(item):
+                raw_start = _prproj_record_first(item, "Start")
+                if not raw_start:
+                    return 0
+                number = _prproj_number(raw_start)
+                return number if number is not None else float("inf")
+            items.sort(key=start_value)
+            clip_items = [item for item in items if not "Transition" in item["tag"]]
+
+            def resolved_item_name(candidate):
+                linked_records = _prproj_item_linked(candidate, index)
+                return (next((part["clip_name"] for part in linked_records
+                              if part["tag"] == "ClipLoggingInfo" and part.get("clip_name")), "")
+                        or next((part.get("name", "") for part in linked_records
+                                 if part["tag"] in {"SubClip", "MasterClip", "ClipProjectItem"}
+                                 and part.get("name")), ""))
+
             for item in items:
-                item_linked, _ = _prproj_linked(item, index)
-                name = ""
-                media = ""
-                for candidate in item_linked:
-                    if candidate["tag"] == "ClipLoggingInfo" and candidate.get("clip_name"):
-                        name = candidate["clip_name"]
-                    if candidate["tag"] in {"SubClip", "MasterClip", "ClipProjectItem"} and not name:
-                        name = candidate.get("name", "")
-                    for value_tag, value in candidate.get("values", ()):
-                        if value_tag in {"FilePath", "ActualMediaFilePath", "RelativePath"} and value:
-                            media = value
+                linked = _prproj_item_linked(item, index)
+                name = resolved_item_name(item)
+                name = name or item.get("name", "")
+                media = next((value for candidate in linked for value_tag, value in candidate.get("values", ())
+                              if value_tag in {"FilePath", "ActualMediaFilePath", "RelativePath"} and value), "")
                 name = name or media
-                raw_ref = next(((ref_type, value) for _, ref_type, value in item.get("refs", ())), None)
-                raw_description = (f"raw {raw_ref[0]}={raw_ref[1]}" if raw_ref else "unaufgeloest")
+                ref = next((ref for ref in item.get("refs", ())
+                            if _prproj_lookup(index, ref[1], ref[2]) is None), None)
+                if ref is None:
+                    ref = next((ref for ref in item.get("refs", ())), None)
+                raw_description = f"raw {ref[1]}={ref[2]}" if ref else "unaufgeloest"
+                components = _prproj_component_records(item, index)
+                component_labels = []
+                audio_item = item["tag"].startswith("Audio")
+                for component in components:
+                    label = _prproj_component_label(component)
+                    if audio_item:
+                        details = _prproj_component_details(component, index)
+                        if details:
+                            label += " (" + ", ".join(details) + ")"
+                    if label:
+                        component_labels.append(label)
+                if "Transition" in item["tag"]:
+                    transition_name = next((label for label in component_labels if label), "")
+                    transition_start = start_value(item)
+                    previous = [clip for clip in clip_items
+                                if _prproj_number(_prproj_record_first(clip, "Start")) is not None
+                                and _prproj_number(_prproj_record_first(clip, "Start")) < transition_start
+                                and _prproj_number(_prproj_record_first(clip, "End")) is not None
+                                and _prproj_number(_prproj_record_first(clip, "End")) >= transition_start]
+                    following = [clip for clip in clip_items
+                                 if _prproj_number(_prproj_record_first(clip, "Start")) is not None
+                                 and _prproj_number(_prproj_record_first(clip, "Start")) >= transition_start
+                                 and clip is not (previous[-1] if previous else None)]
+                    if previous and following:
+                        left = resolved_item_name(previous[-1]) or "unbekannt"
+                        right = resolved_item_name(following[0]) or "unbekannt"
+                        name = (transition_name or name or "Uebergang") + f", zwischen {left} und {right}"
+                    else:
+                        name = transition_name or name
                 item_line = f"    - {item['tag']}: {name or raw_description}"
                 for time_tag in ("Start", "End", "InPoint", "OutPoint"):
                     raw = _prproj_record_first(item, time_tag)
+                    if time_tag == "Start" and not raw:
+                        item_line += " | Start: 0.00 s (Standard)"
+                        continue
                     seconds = _prproj_seconds(raw)
                     if not seconds:
+                        if time_tag == "End":
+                            item_line += (f" | End: nicht auswertbar ({raw})" if raw
+                                          else " | End: nicht verfuegbar")
+                        elif time_tag == "Start" and raw:
+                            item_line += f" | Start: nicht auswertbar ({raw})"
                         continue
                     item_line += f" | {time_tag}: {seconds}"
                     number = _prproj_number(raw)
-                    if fps and number is not None:
-                        seconds_value = number / PRPROJ_TICKS_PER_SECOND
-                        minute, rem = divmod(seconds_value, 60)
+                    if fps is not None and number is not None and time_tag in {"Start", "End"}:
+                        total_seconds = max(0.0, number / PRPROJ_TICKS_PER_SECOND)
+                        minute, rem = divmod(total_seconds, 60)
                         whole = int(rem)
-                        frame = int((rem - whole) * fps)
+                        frame = min(int((rem - whole) * fps), max(0, int(round(fps)) - 1))
                         item_line += f" ({int(minute):02d}:{whole:02d}.{frame:02d})"
                     if time_tag == "End" and number is not None:
                         end_seconds = number / PRPROJ_TICKS_PER_SECOND
                         max_end = end_seconds if max_end is None else max(max_end, end_seconds)
-                components = []
-                for candidate in item_linked:
-                    if candidate["tag"].endswith("Component") and not candidate["tag"].endswith("ComponentParam"):
-                        label = (_prproj_record_first(candidate, "MatchName")
-                                 or _prproj_record_first(candidate, "DisplayName")
-                                 or _prproj_record_first(candidate, "Name"))
-                        if not label:
-                            continue
-                        component_name = _prproj_mapped_name(label)
-                        component_text = component_name
-                        component_links, _ = _prproj_linked(candidate, index)
-                        params = [part for part in component_links
-                                  if part["tag"] in {"VideoComponentParam", "AudioComponentParam"}
-                                  or part["tag"].endswith("ComponentParam")]
-                        parameter_text = []
-                        for param in params:
-                            param_name = _prproj_record_first(param, "Name")
-                            current = _prproj_record_first(param, "CurrentValue")
-                            keyframe_count = param.get("keyframe_count", 0)
-                            defaults = (_prproj_record_first(param, "DefaultValue")
-                                        or _prproj_record_first(param, "StartValue")
-                                        or _prproj_record_first(param, "Default"))
-                            if keyframe_count:
-                                times = [_prproj_seconds(value) for tag, value in param.get("values", ())
-                                         if tag == "Time" and _prproj_seconds(value)]
-                                detail = f"{keyframe_count} Keyframes"
-                                if times:
-                                    detail += f" ({times[0]} bis {times[-1]})"
-                            elif current and (not defaults or current != defaults):
-                                detail = current
-                            else:
-                                continue
-                            parameter_text.append(f"{param_name or param['tag']}: {detail}")
-                        if parameter_text:
-                            component_text += " (" + ", ".join(parameter_text) + ")"
-                        components.append(component_text)
-                if components:
-                    item_line += " | Komponenten: " + " -> ".join(components)
+                if "Transition" in item["tag"] and not _prproj_record_first(item, "End"):
+                    duration = _prproj_record_first(item, "Duration")
+                    if duration:
+                        duration_seconds = _prproj_seconds(duration)
+                        item_line += (f" | Dauer: {duration_seconds}" if duration_seconds
+                                      else f" | Dauer nicht auswertbar: {duration}")
+                if component_labels:
+                    item_line += " | Komponenten: " + " -> ".join(component_labels)
+                if "Transition" not in item["tag"]:
+                    facts = []
+                    volume_keyframes = opacity_keyframes = 0
+                    for candidate in linked:
+                        if _prproj_record_first(candidate, "IsTimeVarying").casefold() in {"true", "1"}:
+                            facts.append("Zeitumkehrung/Time-Remapping aktiv")
+                        speed = _prproj_record_first(candidate, "Speed")
+                        reverse = _prproj_record_first(candidate, "Reverse")
+                        if speed:
+                            facts.append(f"Geschwindigkeit: {speed}")
+                        if reverse.casefold() in {"true", "1"}:
+                            facts.append("Rueckwaerts")
+                    for component in components:
+                        for param in _prproj_component_parameters(component, index):
+                            pname = _prproj_record_first(param, "Name").casefold()
+                            if any(value in pname for value in ("volume", "lautstaerke", "lautstärke")):
+                                volume_keyframes += param.get("keyframe_count", 0)
+                            if any(value in pname for value in ("opacity", "deckkraft")):
+                                opacity_keyframes += param.get("keyframe_count", 0)
+                    if volume_keyframes:
+                        facts.append(f"Lautstaerke-Keyframes: {volume_keyframes}")
+                    if opacity_keyframes:
+                        facts.append(f"Deckkraft-Keyframes: {opacity_keyframes}")
+                    if facts:
+                        item_line += " | " + ", ".join(dict.fromkeys(facts))
                 lines.append(item_line)
         if max_end is not None:
             lines.append(f"  - Dauer: {max_end:.2f} s")
+        else:
+            lines.append("  - leer" if not assigned else "  - Dauer: nicht verfuegbar")
     return "\n".join(lines)
 
 
 def _prproj_diagnostic(index, tag_counts):
     lines = ["## Struktur-Diagnose", "", "### TrackItem-Schema"]
-    all_records, seen = [], set()
-    for record in list(index["by_id"].values()) + list(index["by_uid"].values()):
-        if id(record) not in seen:
-            seen.add(id(record))
-            all_records.append(record)
+    all_records = index["records"]
     samples = [record for record in all_records if record["tag"] == "Sequence"][:3]
     samples.extend([record for record in all_records
                     if record["tag"].endswith("TrackItem")][:3])
@@ -811,8 +1185,8 @@ def _prproj_diagnostic(index, tag_counts):
     lines.extend(f"- {tag}: {count}" for tag, count in sorted(index["track_tags"].items()))
     unresolved = 0
     for record in all_records:
-        for _, ref_type, value in record.get("refs", ()):
-            if _prproj_lookup(index, ref_type, value) is None:
+        for ref in record.get("refs", ()):
+            if _prproj_lookup(index, ref[1], ref[2]) is None:
                 unresolved += 1
     lines.extend(("", f"- Objekte indiziert: {index['object_count']}",
                   f"- Ungeloeste Referenzen: {unresolved}", "", "### Tag-Statistik (Top 60)"))
@@ -820,187 +1194,360 @@ def _prproj_diagnostic(index, tag_counts):
     return "\n".join(lines)
 
 
-def _prproj_summary(source):
-    item_names = []
-    media_values = []
-    media_rates = []
-    sequences = []
-    component_names = Counter()
-    match_display_names = Counter()
-    all_names = set()
-    all_name_occurrences = Counter()
-    tag_counts = Counter()
-    preset_text = []
+def _prproj_noise_stats(text):
+    categories = {}
+    opaque_parents = Counter()
     stack = []
-    sequence_stack = []
+    byte_offset = 0
+    cursor = 0
+    for match in PRPROJ_XML_TOKEN_RE.finditer(text):
+        token = match.group()
+        byte_offset += len(text[cursor:match.start()].encode("utf-8"))
+        start_byte = byte_offset
+        token_bytes = len(token.encode("utf-8"))
+        byte_offset += token_bytes
+        cursor = match.end()
+        if match.group(2) is None:
+            continue
+        closing, lexical_tag = match.group(1), match.group(2)
+        local_tag = lexical_tag.rsplit(":", 1)[-1]
+        if not closing:
+            parent = stack[-1][1] if stack else ""
+            self_closing = token.rstrip().endswith("/>")
+            if _prproj_is_omitted_tag(local_tag):
+                if local_tag == "OpaqueData":
+                    opaque_parents[parent or "(root)"] += 1
+                category = ("*Column" if local_tag.endswith("Column") else
+                            "ProjectViewState*" if local_tag.startswith("ProjectViewState") else local_tag)
+                if self_closing:
+                    entry = categories.setdefault(category, [0, 0])
+                    entry[0] += 1
+                    entry[1] += token_bytes
+            if not self_closing:
+                stack.append((lexical_tag, local_tag,
+                              category if _prproj_is_omitted_tag(local_tag) else "", start_byte, parent))
+        elif stack:
+            if stack[-1][0] == lexical_tag:
+                open_tag, open_local, category, start, parent = stack.pop()
+                if _prproj_is_omitted_tag(open_local):
+                    entry = categories.setdefault(category, [0, 0])
+                    entry[0] += 1
+                    entry[1] += byte_offset - start
+    byte_offset += len(text[cursor:].encode("utf-8"))
+    for _, local_tag, category, start, _ in stack:
+        if category and _prproj_is_omitted_tag(local_tag):
+            entry = categories.setdefault(category, [0, 0])
+            entry[0] += 1
+            entry[1] += byte_offset - start
+    return categories, opaque_parents
 
+
+def _prproj_effect_table(index):
+    components = [record for record in index["records"]
+                  if record["tag"] in PRPROJ_COMPONENT_TAGS
+                  or (record["tag"].endswith("Component")
+                      and not record["tag"].endswith("ComponentParam"))]
+    timeline_clips = {effect: set() for effect, _ in PRPROJ_EFFECT_SEARCHES}
+    components_by_id = {_prproj_identity(component): component for component in components}
+    records_by_identity = {_prproj_identity(record): record for record in index["records"]}
+    parameter_owners = {}
+    for component in components:
+        for ref in component.get("refs", ()):
+            parameter = _prproj_lookup(index, ref[1], ref[2])
+            if parameter and (parameter["tag"] in PRPROJ_COMPONENT_PARAM_TAGS
+                              or parameter["tag"].endswith("ComponentParam")):
+                parameter_owners.setdefault(_prproj_identity(parameter), component)
+    assignments = index.get("timeline_assignments", {})
+    for assigned in assignments.values():
+        for item_id, item in records_by_identity.items():
+            if item_id not in assigned or not item["tag"].endswith("TrackItem"):
+                continue
+            for component in _prproj_component_records(item, index):
+                fields = (_prproj_record_first(component, "MatchName"),
+                          _prproj_record_first(component, "DisplayName"),
+                          _prproj_record_first(component, "Name"))
+                for effect, aliases in PRPROJ_EFFECT_SEARCHES:
+                    folded = " ".join(fields).casefold()
+                    if effect == "Dip to Black/White":
+                        matched = ("dip to" in folded or
+                                   (("abblenden" in folded or "aufblenden" in folded)
+                                    and ("schwarz" in folded or "weiss" in folded or "weiß" in folded)))
+                    else:
+                        matched = any(alias.casefold() in folded for alias in aliases)
+                    if matched:
+                        timeline_clips[effect].add(item_id)
+    lines = []
+    inventory = Counter(_prproj_component_label(component) or component["tag"]
+                        for component in components)
+    if inventory:
+        lines.extend(["Komponenten:", *(
+            f"- {name} x{count}" for name, count in sorted(inventory.items())
+        ), ""])
+    lines.extend(["| Effekt | Ergebnis | Komponenten im Projekt | Clips in Timeline |",
+                  "|---|---|---:|---:|"])
+    for effect, aliases in PRPROJ_EFFECT_SEARCHES:
+        count = 0
+        for component in components:
+            fields = (_prproj_record_first(component, "MatchName"),
+                      _prproj_record_first(component, "DisplayName"),
+                      _prproj_record_first(component, "Name"))
+            folded = " ".join(fields).casefold()
+            if effect == "Dip to Black/White":
+                matched = ("dip to" in folded or
+                           (("abblenden" in folded or "aufblenden" in folded)
+                            and ("schwarz" in folded or "weiss" in folded or "weiß" in folded)))
+            else:
+                matched = any(alias.casefold() in folded for alias in aliases)
+            if matched:
+                count += 1
+        clip_count = len(timeline_clips[effect])
+        lines.append(f"| {effect} | {'Gefunden' if count else 'Nicht gefunden'} | {count} | {clip_count} |")
+
+    exposure_count = 0
+    owners = Counter()
+    for param in index["records"]:
+        if param["tag"] not in PRPROJ_COMPONENT_PARAM_TAGS and not param["tag"].endswith("ComponentParam"):
+            continue
+        if _prproj_record_first(param, "Name").casefold() != "belichtung":
+            continue
+        exposure_count += 1
+        parent = components_by_id.get(param.get("xml_parent_identity", ""))
+        if parent is None:
+            parent = parameter_owners.get(_prproj_identity(param))
+        owner_name = _prproj_component_label(parent) if parent else ""
+        owners[owner_name or "Besitzer nicht aufloesbar"] += 1
+    if exposure_count:
+        owner_text = ", ".join(f"{name} x{count}" for name, count in sorted(owners.items()))
+        lines.append(f"\nParameter 'Belichtung': {exposure_count}x, Besitzer-Komponenten: {owner_text}")
+    sample_files = sorted({value for record in index["records"]
+                           for tag, value in record.get("values", ())
+                           if (tag in {"FilePath", "ActualMediaFilePath", "RelativePath"}
+                               or (tag == "Name" and _prproj_name_looks_like_file(value)))
+                           and value and any(alias.casefold() in value.casefold()
+                                             for alias in ("Enhance Speech", "Sprache verbessern"))})
+    if sample_files:
+        lines.append("Hinweis: Dateien aus Sprache verbessern gefunden: " + ", ".join(sample_files))
+    return lines
+
+
+def _prproj_markers(index):
+    markers = [record for record in index["records"] if record["tag"] == "Marker"]
+    if not markers:
+        return ""
+    groups = {}
+    records_by_identity = {_prproj_identity(record): record for record in index["records"]}
+    item_sequences = {}
+    for sequence_id, assigned in index.get("timeline_assignments", {}).items():
+        for item_id in assigned:
+            item_sequences[item_id] = sequence_id
+    for marker in markers:
+        owner = records_by_identity.get(marker.get("xml_parent_identity", ""))
+        sequence_id = marker.get("sequence_id") or (
+            item_sequences.get(_prproj_identity(owner), "") if owner else ""
+        )
+        sequence = next((record for record in index["records"]
+                         if record["tag"] == "Sequence" and _prproj_identity(record) == sequence_id), None)
+        owner_name = (owner.get("name") if owner else "") or marker.get("clip_owner")
+        if owner and not owner_name and owner["tag"].endswith("TrackItem"):
+            owner_name = next((candidate.get("name", "") for candidate in _prproj_item_linked(owner, index)
+                               if candidate["tag"] in {"SubClip", "MasterClip", "ClipProjectItem"}
+                               and candidate.get("name")), "")
+        group_name = sequence.get("name") if sequence else (owner_name or "Clip/Sequenz nicht aufgeloest")
+        groups.setdefault(group_name or "(ohne Namen)", []).append(marker)
+    lines = []
+    for group_name in sorted(groups):
+        lines.append(f"### {group_name}")
+        for marker in groups[group_name]:
+            name = _prproj_record_first(marker, "Name") or "(ohne Namen)"
+            comment = _prproj_record_first(marker, "Comment")
+            start = _prproj_record_first(marker, "Start") or _prproj_record_first(marker, "Time")
+            seconds = _prproj_seconds(start) if start else "nicht verfuegbar"
+            lines.append(f"- {name}" + (f" — {comment}" if comment else "") + f" | Start: {seconds}")
+    return "## Marker\n\n" + "\n".join(lines)
+
+
+def _prproj_sequence_section(index):
+    lines = []
+    sequences = [record for record in index["records"] if record["tag"] == "Sequence"]
+    for sequence in sequences:
+        uid = sequence.get("object_uid") or ""
+        title = sequence.get("name") or f"(ohne Namen, ObjectUID {uid[:8] or 'nicht vorhanden'})"
+        tracks = index.get("sequence_tracks", {}).get(_prproj_identity(sequence), [])
+        video_tracks = sum(kind == "Video" for _, kind, _ in tracks)
+        audio_tracks = sum(kind == "Audio" for _, kind, _ in tracks)
+        items = [item for _, _, track_items in tracks for item in track_items]
+        rate = index.get("sequence_fps", {}).get(_prproj_identity(sequence))
+        fps = f"{_prproj_fmt_number(rate)} fps" if rate is not None else "Bildrate nicht gefunden"
+        size = _prproj_sequence_size(sequence, index) or "Bildgroesse nicht gefunden"
+        ends = [_prproj_number(_prproj_record_first(item, "End")) for item in items]
+        ends = [value / PRPROJ_TICKS_PER_SECOND for value in ends if value is not None]
+        duration = f"{max(ends):.2f} s" if ends else ("0.00 s" if not items else "nicht verfuegbar")
+        lines.append(f"- **{title}** | ObjectUID: {uid[:8] or 'nicht vorhanden'} | "
+                     f"Bildgroesse: {size} | Bildrate: {fps} | Dauer: {duration} | "
+                     f"Video-Tracks: {video_tracks} | Audio-Tracks: {audio_tracks} | "
+                     f"Items: {len(items) if items else 'leer'}")
+    return "## Sequenzen\n\n" + "\n".join(lines) if lines else ""
+
+
+def _prproj_completeness(index, tag_counts, raw_text, filtered_text, truncated,
+                         decompressed_bytes=None, parse_truncated=False,
+                         appendix_ends_with=None):
+    lines = ["## Vollstaendigkeits-Check", "", "### TrackItem-Abgleich"]
+    timeline_counts = Counter()
+    assigned_ids = set()
+    for assigned in index.get("timeline_assignments", {}).values():
+        assigned_ids.update(assigned)
+    for record in index["records"]:
+        if record["tag"].endswith("TrackItem") and _prproj_identity(record) in assigned_ids:
+            timeline_counts[record["tag"]] += 1
+    item_records = [record for record in index["records"] if record["tag"].endswith("TrackItem")]
+    unassigned_records = []
+    for tag in sorted(index["track_tags"]):
+        total = index["track_tags"][tag]
+        listed = timeline_counts[tag]
+        lines.append(f"- {tag}: im XML: {total} | in Timeline gelistet: {listed} | nicht zugeordnet: {total - listed}")
+        missing = [record for record in item_records
+                   if record["tag"] == tag and _prproj_identity(record) not in assigned_ids]
+        unassigned_records.extend(missing)
+    if unassigned_records:
+        lines.extend(("", "### Nicht zugeordnete Items"))
+        for record in unassigned_records:
+            raw_ref = next((f"{ref[1]}={ref[2]}" for ref in record.get("refs", ())), "")
+            name = record.get("name") or raw_ref or "Name nicht aufgeloest"
+            lines.append(f"- {record['tag']}, ObjectID {record.get('object_id') or '(ohne ID)'}: {name}")
+    for tag, label in (("MasterClip", "MasterClips"), ("SubClip", "SubClips"), ("Sequence", "Sequences")):
+        total = tag_counts.get(tag, index["tag_counts"].get(tag, 0))
+        listed = sum(record["tag"] == tag for record in index["records"])
+        lines.append(f"- {label}: im XML: {total} | gelistet: {listed}")
+    categories, opaque_parents = _prproj_noise_stats(raw_text)
+    lines.extend(("", "### Ausgelassene Rausch-Teilbaeume",
+                  "| Tag | Anzahl | Bytes (gesamt) |", "|---|---:|---:|"))
+    for tag, (count, byte_count) in sorted(categories.items()):
+        lines.append(f"| {tag} | {count} | {byte_count} |")
+    for parent, count in sorted(opaque_parents.items()):
+        lines.append(f"- OpaqueData-Eltern-Tag {parent}: {count}")
+    if index.get("dropped_refs"):
+        lines.append(f"- Wegen Indexgrenze nicht gespeicherte Referenzen: {index['dropped_refs']}")
+    raw_size = decompressed_bytes if decompressed_bytes is not None else len(raw_text.encode("utf-8"))
+    raw_size_text = f"mindestens {raw_size}" if parse_truncated else str(raw_size)
+    appendix_closed = (filtered_text.rstrip().endswith("</PremiereData>")
+                       if appendix_ends_with is None else appendix_ends_with)
+    lines.extend(("", f"- Dekomprimiertes XML: {raw_size_text} Bytes",
+                  f"- Gefiltertes XML: {len(filtered_text.encode('utf-8'))} Bytes",
+                  f"- XML-Anhang endet mit </PremiereData>: {'ja' if appendix_closed else 'nein'}",
+                  f"- Durch MAX_PRPROJ_XML_BYTES gekuerzt: {'ja' if truncated else 'nein'}",
+                  f"- Dekomprimierung an MAX_PRPROJ_PARSE_BYTES abgeschnitten: {'ja' if parse_truncated else 'nein'}"))
+    return "\n".join(lines)
+
+
+def _prproj_summary(source, raw_text="", filtered_text="", truncated=False,
+                    decompressed_bytes=None, parse_truncated=False,
+                    appendix_ends_with=None):
+    item_names, media_values, media_rates, preset_text = [], [], [], []
+    tag_counts = Counter()
+    stack = []
+    omitted_depth = 0
     source.seek(0)
-    for event, elem in ET.iterparse(source, events=("start", "end")):
+    events = iter(ET.iterparse(source, events=("start", "end")))
+    while True:
+        try:
+            event, elem = next(events)
+        except StopIteration:
+            break
+        except ET.ParseError:
+            if not parse_truncated:
+                raise
+            break
         tag = _prproj_local_name(elem.tag)
         if event == "start":
-            if not any(_prproj_is_omitted_tag(parent) for parent in stack) and not _prproj_is_omitted_tag(tag):
+            is_ref_element = (any(ref in elem.attrib for ref in ("ObjectRef", "ObjectURef"))
+                              and not any(identity in elem.attrib for identity in ("ObjectID", "ObjectUID")))
+            omitted = _prproj_is_omitted_tag(tag)
+            if not omitted_depth and not omitted and not is_ref_element:
                 tag_counts[tag] += 1
             stack.append(tag)
-            if tag == "Sequence":
-                sequence_stack.append({"name": "", "frames": [], "rates": [], "times": []})
+            if omitted:
+                omitted_depth += 1
             continue
-
         value = (elem.text or "").strip()
         parent = stack[-2] if len(stack) > 1 else ""
-        current_sequence = sequence_stack[-1] if sequence_stack else None
-        if tag == "Name" and value:
-            all_names.add(value)
-            all_name_occurrences[value] += 1
-            if parent in PRPROJ_ITEM_TAGS:
-                item_names.append((parent, value))
-            if parent == "Sequence" and current_sequence is not None:
-                current_sequence["name"] = value
+        if tag == "Name" and value and parent in PRPROJ_ITEM_TAGS:
+            item_names.append((parent, value))
             if parent == "SubClip":
                 media_values.append(value)
-            if parent in {"VideoComponentParam", "AudioComponentParam"}:
-                component_names[value] += 1
         elif tag in {"ActualMediaFilePath", "FilePath", "RelativePath", "Title"} and value:
             if _prproj_name_looks_like_file(value):
                 media_values.append(value)
         elif tag == "ClipName" and value and "ClipLoggingInfo" in stack[:-1]:
             media_values.append(value)
-            all_names.add(value)
-            all_name_occurrences[value] += 1
-        elif tag in {"MatchName", "DisplayName"} and value:
-            match_display_names[value] += 1
-            all_names.add(value)
-            all_name_occurrences[value] += 1
-        elif tag in {"MediaFrameRate", "FrameRate"} and value:
-            fps = _prproj_fps(value)
-            if fps:
-                media_rates.append(fps)
-                if current_sequence is not None:
-                    current_sequence["rates"].append(fps)
-        elif tag in {"FrameRect", "VideoFrameRect"} and current_sequence is not None:
-            size = _prproj_frame_size(value)
-            if size:
-                current_sequence["frames"].append((tag, size))
-        elif tag in {"OriginalDuration", "InPoint", "OutPoint"} and current_sequence is not None:
-            seconds = _prproj_seconds(value)
-            if seconds:
-                current_sequence["times"].append((tag, seconds))
-        elif tag in {"Start", "End"} and current_sequence is not None and any(
-            item.endswith("TrackItem") for item in stack[:-1]
-        ):
-            seconds = _prproj_seconds(value)
-            if seconds:
-                current_sequence["times"].append((tag, seconds))
+        elif tag in {"MediaFrameRate", "FrameRate", "VideoFrameRate"} and value:
+            number = _prproj_number(value)
+            parent_context = " ".join(stack[:-1]).casefold()
+            ticks_fps = _prproj_fps(value)
+            if "audio" in parent_context and number is not None:
+                media_rates.append(f"Audio-Samplerate: {int(number)} Hz")
+            elif ticks_fps:
+                media_rates.append(f"Video-Bildrate: {ticks_fps}")
+            elif number is not None and number >= 1000:
+                media_rates.append(f"Audio-Samplerate: {int(number)} Hz")
         elif tag == "ExportSettings.ExportedPreset.SaveAsFile" and value:
             preset_text.append(value)
-
-        if tag == "Sequence" and sequence_stack:
-            sequences.append(sequence_stack.pop())
         elem.clear()
         stack.pop()
+        if _prproj_is_omitted_tag(tag):
+            omitted_depth -= 1
 
     sections = []
     index = None
     index_error = None
     try:
-        index = _prproj_build_index(source)
-        all_names.update(index["all_names"])
+        index = _prproj_build_index(source, allow_partial=parse_truncated)
     except Exception as error:
         index_error = error
 
+    def add_section(title, builder):
+        try:
+            value = builder()
+            if value:
+                sections.append(value)
+        except Exception as error:
+            sections.append(f"## {title}\n\nAbschnitt {title} nicht auswertbar: {error}")
+
     if item_names:
-        try:
-            media_by_name = {}
-            if index is not None:
-                for record in list(index["by_id"].values()) + list(index["by_uid"].values()):
-                    if record["tag"] != "MasterClip":
-                        continue
-                    linked, _ = _prproj_linked(record, index)
-                    for candidate in linked:
-                        for value_tag, value in candidate.get("values", ()):
-                            if value_tag in {"ActualMediaFilePath", "FilePath", "RelativePath"} and value:
-                                media_by_name[record.get("name", "")] = value
-                                break
-                        if record.get("name", "") in media_by_name:
-                            break
-            item_names = [
-                (tag, f"{name} — {media_by_name[name]}" if tag == "MasterClip" and name in media_by_name else name)
-                for tag, name in item_names
-            ]
-            item_names = list(dict.fromkeys(item_names))
-            sections.append("## Projekt-Struktur\n\n" + "\n".join(
-                f"- {tag}: {name}" for tag, name in item_names
-            ))
-        except Exception as error:
-            sections.append(f"## Projekt-Struktur\n\nAbschnitt Projekt-Struktur nicht auswertbar: {error}")
-    media_unique = list(dict.fromkeys(media_values))
-    if media_unique or media_rates:
-        lines = [f"- {value}" for value in media_unique]
-        lines.extend(f"- MediaFrameRate: {rate}" for rate in dict.fromkeys(media_rates))
-        sections.append("## Medien\n\n" + "\n".join(lines))
-    if sequences:
-        lines = []
-        for sequence_index, sequence in enumerate(sequences, 1):
-            title = sequence["name"] or f"Sequenz {sequence_index}"
-            lines.append(f"- **{title}**")
-            lines.extend(f"  - {tag}: {size}" for tag, size in dict.fromkeys(sequence["frames"]))
-            lines.extend(f"  - Bildrate: {rate}" for rate in dict.fromkeys(sequence["rates"]))
-            lines.extend(f"  - {tag}: {seconds}" for tag, seconds in sequence["times"])
-        sections.append("## Sequenzen\n\n" + "\n".join(lines))
-
-    if sequences:
-        try:
-            if index is None:
-                raise RuntimeError(index_error or "keine Sequenzobjekte indiziert")
-            timeline = _prproj_timeline(index)
-            if not timeline:
-                raise RuntimeError("keine Sequenzobjekte indiziert")
-            sections.append("## Timeline (aufgeloest)\n\n" + timeline)
-        except Exception as error:
-            sections.append(f"## Timeline (aufgeloest)\n\nAbschnitt Timeline nicht auswertbar: {error}")
-
-    try:
-        lines = []
-        if component_names:
-            lines.append("Komponenten:")
-            lines.extend(f"- {name} x{count}" for name, count in sorted(component_names.items()))
-        if match_display_names:
-            lines.append("MatchName / DisplayName:")
-            lines.extend(f"- {name} x{count}" for name, count in sorted(match_display_names.items()))
-        lines.extend(("", "| Effekt | Ergebnis | Fundstellen |", "|---|---|---|"))
-        for effect, aliases in PRPROJ_EFFECT_SEARCHES:
-            def matches(name):
-                folded = name.casefold()
-                if effect == "Dip to Black/White":
-                    return ("dip to" in folded or
-                            (("abblenden" in folded or "aufblenden" in folded)
-                             and ("schwarz" in folded or "weiss" in folded or "weiß" in folded)))
-                return any(alias.casefold() in folded for alias in aliases)
-            found_count = sum(count for name, count in all_name_occurrences.items() if matches(name))
-            lines.append(f"| {effect} | {'Gefunden' if found_count else 'Nicht gefunden'} | {found_count} |")
-        sections.append("## Effekte und Komponenten\n\n" + "\n".join(lines).strip())
-    except Exception as error:
-        sections.append(f"## Effekte und Komponenten\n\nAbschnitt Effekte und Komponenten nicht auswertbar: {error}")
-
-    if preset_text:
-        try:
-            preset_lines = _prproj_export_summary(preset_text[0])
-            if preset_lines:
-                sections.append("## Export-Preset (eingebettet)\n\n" + "\n".join(
-                    f"- {line}" for line in preset_lines
-                ))
-        except Exception as error:
-            sections.append(f"## Export-Preset (eingebettet)\n\nAbschnitt Export-Preset nicht auswertbar: {error}")
-    if tag_counts:
-        sections.append("## Tag-Statistik (Top 60)\n\n" + "\n".join(
-            f"- {tag}: {count}" for tag, count in tag_counts.most_common(60)
-        ))
+        add_section("Projekt-Struktur", lambda: "## Projekt-Struktur\n\n" + "\n".join(
+            f"- {tag}: {name}" for tag, name in dict.fromkeys(item_names)))
+    if media_values or media_rates:
+        add_section("Medien", lambda: "## Medien\n\n" + "\n".join(
+            f"- {value}" for value in dict.fromkeys(media_values + media_rates)))
     if index is not None:
         try:
-            sections.append(_prproj_diagnostic(index, tag_counts))
+            timeline = _prproj_timeline(index)
         except Exception as error:
-            sections.append(f"## Struktur-Diagnose\n\nAbschnitt Struktur-Diagnose nicht auswertbar: {error}")
+            timeline = ""
+            sections.append(f"## Timeline (aufgeloest)\n\nAbschnitt Timeline nicht auswertbar: {error}")
+        add_section("Sequenzen", lambda: _prproj_sequence_section(index))
+        if timeline:
+            sections.append("## Timeline (aufgeloest)\n\n" + timeline)
+        add_section("Effekte und Komponenten", lambda:
+                    "## Effekte und Komponenten\n\n" + "\n".join(_prproj_effect_table(index)))
+        add_section("Marker", lambda: _prproj_markers(index))
+        if raw_text and filtered_text:
+            add_section("Struktur-Diagnose", lambda: _prproj_diagnostic(index, tag_counts))
+            add_section("Vollstaendigkeits-Check", lambda:
+                        _prproj_completeness(index, tag_counts, raw_text, filtered_text, truncated,
+                                             decompressed_bytes, parse_truncated, appendix_ends_with))
     elif index_error is not None:
+        sections.append(f"## Timeline (aufgeloest)\n\nAbschnitt Timeline nicht auswertbar: {index_error}")
         sections.append(f"## Struktur-Diagnose\n\nAbschnitt Struktur-Diagnose nicht auswertbar: {index_error}")
+
+    if preset_text:
+        add_section("Export-Preset (eingebettet)", lambda: (
+            "## Export-Preset (eingebettet)\n\n" + "\n".join(
+                f"- {line}" for line in _prproj_export_summary(preset_text[0])
+            )))
+    if tag_counts:
+        add_section("Tag-Statistik (Top 60)", lambda: "## Tag-Statistik (Top 60)\n\n" + "\n".join(
+            f"- {tag}: {count}" for tag, count in tag_counts.most_common(60)))
     return "\n\n".join(sections)
 
 
@@ -1088,22 +1635,24 @@ def _prproj_filter_xml(text):
                 skip_depth += 1
     if skip_start is None:
         pieces.append(text[position:])
-        filtered = "".join(pieces)
-        def drop_attributes(match):
-            token = match.group()
-            if match.group(2) is None:
-                return token
-            return re.sub(
-                r"\s+(?:ClassID|Version)\s*=\s*(?:\"[^\"]*\"|'[^']*')",
-                "", token,
-            )
-        filtered = PRPROJ_XML_TOKEN_RE.sub(drop_attributes, filtered)
-        return re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", filtered)
-    return text
+    else:
+        pieces.append(text[position:skip_start])
+        pieces.append(f"<!-- omitted: {skip_tag}, incomplete subtree -->")
+    filtered = "".join(pieces)
+
+    def drop_attributes(match):
+        token = match.group()
+        if match.group(2) is None:
+            return token
+        return re.sub(
+            r"\s+(?:ClassID|Version)\s*=\s*(?:\"[^\"]*\"|'[^']*')",
+            "", token,
+        )
+    filtered = PRPROJ_XML_TOKEN_RE.sub(drop_attributes, filtered)
+    return re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", filtered)
 
 
 def _prproj_xml_block(text, truncated, filtered=True):
-    text = re.sub(r">\s*<", ">\n\n<", text)
     fence = "`" * max(3, max([len(m.group()) + 1 for m in re.finditer(r"`+", text)] or [3]))
     note = "\n\n*(XML gekuerzt; das vollstaendige Original liegt in `Originale/`.)*" if truncated else ""
     heading = ("## XML (gefiltert, gekuerzt)\n\n" if truncated else
@@ -1118,6 +1667,7 @@ def process_prproj(path: Path):
     with tempfile.TemporaryFile() as expanded:
         total = 0
         gzip_error = False
+        parse_truncated = False
         try:
             with gzip.open(path, "rb") as source:
                 while total < MAX_PRPROJ_PARSE_BYTES:
@@ -1126,30 +1676,39 @@ def process_prproj(path: Path):
                         break
                     expanded.write(chunk)
                     total += len(chunk)
+                if total >= MAX_PRPROJ_PARSE_BYTES and source.read(1):
+                    parse_truncated = True
         except (EOFError, OSError, zlib.error):
             gzip_error = True
 
         try:
             if gzip_error:
                 raise OSError("Unvollstaendiger gzip-Datenstrom")
-            summary = _prproj_summary(expanded)
             expanded.seek(0)
             raw_text = expanded.read().decode("utf-8", errors="replace")
             filtered = _prproj_filter_xml(raw_text)
-            filtered_bytes = filtered.encode("utf-8")
-            truncated = len(filtered_bytes) > MAX_PRPROJ_XML_BYTES
-            appendix = filtered_bytes[:MAX_PRPROJ_XML_BYTES].decode("utf-8", errors="replace")
-            xml_block = _prproj_xml_block(appendix, truncated)
+            rendered = re.sub(r">\s*<", ">\n\n<", filtered)
+            rendered_bytes = rendered.encode("utf-8")
+            truncated = len(rendered_bytes) > MAX_PRPROJ_XML_BYTES
+            appendix = rendered_bytes[:MAX_PRPROJ_XML_BYTES].decode("utf-8", errors="ignore")
+            summary = _prproj_summary(
+                expanded, raw_text, filtered,
+                truncated,
+                decompressed_bytes=total,
+                parse_truncated=parse_truncated,
+                appendix_ends_with=appendix.rstrip().endswith("</PremiereData>"),
+            )
+            xml_block = _prproj_xml_block(appendix, truncated or parse_truncated)
             content = (summary + "\n\n" if summary else "") + xml_block
             status = "OK (Premiere-Projekt, Zusammenfassung + XML"
-            if truncated:
+            if truncated or parse_truncated:
                 status += ", gekuerzt"
             return content, status + ")", "ok"
-        except (ET.ParseError, EOFError, OSError, zlib.error):
+        except Exception:
             expanded.seek(0)
             raw = expanded.read(MAX_PRPROJ_XML_BYTES + 1)
             truncated = len(raw) > MAX_PRPROJ_XML_BYTES
-            text = raw[:MAX_PRPROJ_XML_BYTES].decode("utf-8", errors="replace")
+            text = raw[:MAX_PRPROJ_XML_BYTES].decode("utf-8", errors="ignore")
             return _prproj_xml_block(text, truncated, filtered=False), "OK (Premiere-Projekt, XML, Fallback)", "hint"
 
 
@@ -1344,30 +1903,25 @@ def pick_output_dir(target: Path):
 
 
 def split_chunks(text: str, limit: int = MAX_MD_BYTES):
-    if len(text.encode("utf-8")) <= limit: return [text]
-    parts, cur, size = [], [], 0
-    paragraphs = []
-    for para in text.split("\n\n"):
-        if len(para.encode("utf-8")) <= limit:
-            paragraphs.append(para)
-            continue
-        piece, piece_size = [], 0
-        for char in para:
-            char_size = len(char.encode("utf-8"))
-            if piece_size + char_size > limit and piece:
-                paragraphs.append("".join(piece))
-                piece, piece_size = [], 0
-            piece.append(char)
-            piece_size += char_size
-        if piece:
-            paragraphs.append("".join(piece))
-    for para in paragraphs:
-        b = len(para.encode("utf-8")) + (2 if cur else 0)
-        if size + b > limit and cur:
-            parts.append("\n\n".join(cur)); cur, size = [], 0
-            b = len(para.encode("utf-8"))
-        cur.append(para); size += b
-    if cur: parts.append("\n\n".join(cur))
+    if limit <= 0:
+        raise ValueError("limit muss positiv sein")
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return [text]
+    parts, start = [], 0
+    while len(encoded) - start > limit:
+        end = start + limit
+        while end > start and encoded[end] & 0xC0 == 0x80:
+            end -= 1
+        if end == start:
+            raise ValueError("limit ist kleiner als ein UTF-8-Zeichen")
+        paragraph_end = encoded.rfind(b"\n\n", start, end)
+        if paragraph_end > start:
+            end = paragraph_end + 2
+        parts.append(encoded[start:end].decode("utf-8"))
+        start = end
+    if start < len(encoded):
+        parts.append(encoded[start:].decode("utf-8"))
     return parts
 
 
@@ -1470,19 +2024,24 @@ def convert_target(target_path, progress_cb=None) -> dict:
 
         written, used_md, created = [], set(), datetime.now().strftime("%Y-%m-%d %H:%M")
         for gname, entries in sorted(groups.items(), key=lambda x: x[0].lower()):
-            parts = split_chunks("\n---\n\n".join(e[3] for e in entries))
             base_md = clean_name(gname)
             missing_in_group = [e[0] for e in entries if e[4]]
             fm_missing = f"fehlende_inhalte: {len(missing_in_group)}\n" if missing_in_group else ""
+            prefix = f"---\ngenerator: {APP_NAME} v{VERSION}\nquelle: {gname}\nerstellt: {created}\n{fm_missing}---\n\n"
+            banner = ""
+            if missing_in_group:
+                banner = "> ⚠️ **Achtung: In dieser Datei fehlen Inhalte (leer oder wahrscheinlich gesperrt):** " + ", ".join(f"`{m}`" for m in missing_in_group) + "\n\n"
+            chunk_limit = MAX_MD_BYTES - max(len(prefix.encode("utf-8")),
+                                             len((prefix + banner).encode("utf-8")))
+            parts = split_chunks("\n---\n\n".join(e[3] for e in entries), chunk_limit)
             for pi, part in enumerate(parts, 1):
                 suf = f"_Teil{pi}" if len(parts) > 1 else ""
                 fname, n = f"{base_md}{suf}.md", 2
                 while fname.lower() in used_md or fname == "00_UEBERSICHT.md": fname, n = f"{base_md}{suf}_{n}.md", n + 1
                 used_md.add(fname.lower())
-                banner = ""
-                if missing_in_group and pi == 1:
-                    banner = "> ⚠️ **Achtung: In dieser Datei fehlen Inhalte (leer oder wahrscheinlich gesperrt):** " + ", ".join(f"`{m}`" for m in missing_in_group) + "\n\n"
-                (output_dir / fname).write_text(f"---\ngenerator: {APP_NAME} v{VERSION}\nquelle: {gname}\nerstellt: {created}\n{fm_missing}---\n\n" + banner + part, encoding="utf-8")
+                file_prefix = prefix + (banner if pi == 1 else "")
+                content = file_prefix + part
+                (output_dir / fname).write_text(content, encoding="utf-8")
                 written.append(fname)
                 if pi == 1:
                     for rel_s, st, cat, _, _m in entries: rows["hint" if cat == "hint" else "ok"].append(f"| `{rel_s}` | `{fname}` | {st} |")

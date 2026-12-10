@@ -155,7 +155,7 @@ def main():
     <VideoComponentParam ObjectID="opacity"><Name>Opacity</Name><Keyframe ObjectID="opacity-kf"/><Keyframe/><Keyframe/><Keyframe/></VideoComponentParam>
     <AudioComponentParam ObjectID="gain"><Name>Gain</Name><CurrentValue>2</CurrentValue><DefaultValue>1</DefaultValue><Keyframe><Time>0</Time></Keyframe><Keyframe><Time>1</Time></Keyframe></AudioComponentParam>
     <AudioComponentParam ObjectID="volume"><Name>Volume</Name><Keyframe/><Keyframe/><Keyframe/></AudioComponentParam>
-    <AudioMediaSource ObjectID="audio-source"><MediaFrameRate>48000</MediaFrameRate><FilePath>/05_Sprachaufnahme_Rauschen/Enhance Speech V2 Sample.wav</FilePath></AudioMediaSource>
+    <AudioMediaSource ObjectID="audio-source"><MediaFrameRate>5292000</MediaFrameRate><FilePath>/05_Sprachaufnahme_Rauschen/Enhance Speech V2 Sample.wav</FilePath></AudioMediaSource>
   </Project>
 </PremiereData>"""
         audit_path = src / "Audit.prproj"
@@ -201,6 +201,9 @@ def main():
         assert "48000 fps" not in audit_content and "Audio-Samplerate: 48000 Hz" in audit_content
         assert "Lumetri | Gefunden | 1 |" in audit_content
         assert "Cross Dissolve | Gefunden | 1 | 1 |" in audit_content
+        assert "| Fade | Gefunden | 1 | 2 |" in audit_content, audit_content.split(
+            "## Effekte und Komponenten", 1
+        )[1].split("## Marker", 1)[0]
         assert "Ultra Key | Gefunden | 1 |" in audit_content
         assert "Parameter 'Belichtung': 1x, Besitzer-Komponenten: Farbe und Kontrast" in audit_content
         assert "DeNoise | Nicht gefunden | 0 |" in audit_content
@@ -222,11 +225,143 @@ def main():
         assert "ClassID=" not in audit_content and "Version=" not in audit_content
         assert sd._prproj_fps("0") is None and sd._prproj_fps("48000") is None
         assert sd._prproj_fps("-10160640000") is None
+        assert sd._prproj_fps("1e-300") is None
         assert sd._prproj_number("NaN") is None and sd._prproj_seconds("1e100") is None
         assert sd._prproj_seconds("9.1e16") is None
         assert sd._prproj_mapped_name("AE.ADBE Motion") == "Motion/Bewegung"
         assert sd._prproj_mapped_name("AE.ADBE Unsharp Mask2") == "Unsharp Mask/Unscharf maskieren"
         assert sd._prproj_mapped_name("AE.ADBE Opacity") == "Opacity/Deckkraft"
+
+        nested_xml = """<PremiereData><Project>
+  <Sequence ObjectID="main-seq" ObjectUID="main-seq-uid">
+    <Name>Nested Main</Name>
+    <TrackGroups><VideoTrackGroup ObjectRef="main-vg"/><AudioTrackGroup ObjectRef="main-ag"/></TrackGroups>
+    <Markers><Marker><MarkerOwner ObjectRef="main-seq"/><Name>Start Marker</Name><Start>254016000000</Start></Marker></Markers>
+  </Sequence>
+  <Sequence ObjectID="nested-seq" ObjectUID="nested-seq-uid">
+    <Name>Nested Content</Name><TrackGroups><VideoTrackGroup ObjectRef="nested-vg"/></TrackGroups>
+  </Sequence>
+  <VideoTrackGroup ObjectID="main-vg"><FrameRate>10160640000</FrameRate><FrameRect>0,0,1920,1080</FrameRect>
+    <Tracks><Track ObjectRef="main-v-track"/></Tracks>
+  </VideoTrackGroup>
+  <AudioTrackGroup ObjectID="main-ag"><Tracks><Track ObjectRef="main-a-track"/></Tracks></AudioTrackGroup>
+  <VideoTrackGroup ObjectID="nested-vg"><FrameRate>10160640000</FrameRate>
+    <Tracks><Track ObjectRef="nested-v-track"/></Tracks>
+  </VideoTrackGroup>
+  <Track ObjectID="main-v-track" Index="0"><TrackItems>
+    <Item ObjectRef="clip-a"/><Item ObjectRef="transition-ab"/><Item ObjectRef="clip-b"/><Item ObjectRef="nested-clip"/>
+  </TrackItems></Track>
+  <Track ObjectID="main-a-track" Index="0"><TrackItems><Item ObjectRef="audio-clip"/></TrackItems></Track>
+  <Track ObjectID="nested-v-track" Index="0"><TrackItems><Item ObjectRef="nested-inner-clip"/></TrackItems></Track>
+  <VideoClipTrackItem ObjectID="clip-a"><FrameRect>0,0,1920,1080</FrameRect>
+    <ClipTrackItem><ComponentOwner><Components ObjectRef="video-chain"/></ComponentOwner><SubClip ObjectRef="sub-a"/></ClipTrackItem>
+    <NestedTiming><End>2540160000000</End></NestedTiming>
+    <TrackItem><Node/><End>1270080000000</End><InPoint>0</InPoint><OutPoint>1270080000000</OutPoint></TrackItem>
+  </VideoClipTrackItem>
+  <VideoTransitionTrackItem ObjectID="transition-ab">
+    <TransitionTrackItem><ComponentChain ObjectRef="transition-chain"/></TransitionTrackItem>
+    <TrackItem><Start>1270080000000</Start><End>1397088000000</End></TrackItem>
+  </VideoTransitionTrackItem>
+  <VideoClipTrackItem ObjectID="clip-b">
+    <ClipTrackItem><ComponentOwner><Components ObjectRef="video-chain"/></ComponentOwner><SubClip ObjectRef="sub-b"/></ClipTrackItem>
+    <TrackItem><Start>1270080000000</Start><End>2540160000000</End></TrackItem>
+  </VideoClipTrackItem>
+  <VideoClipTrackItem ObjectID="nested-clip">
+    <ClipTrackItem><Clip ObjectURef="nested-seq-uid"/></ClipTrackItem>
+    <TrackItem><Start>2540160000000</Start><End>2794176000000</End></TrackItem>
+  </VideoClipTrackItem>
+  <AudioClipTrackItem ObjectID="audio-clip">
+    <ClipTrackItem><ComponentOwner><Components ObjectRef="audio-chain"/></ComponentOwner><SubClip ObjectRef="audio-sub"/></ClipTrackItem>
+    <TrackItem><Node/><End>1270080000000</End><InPoint>0</InPoint><OutPoint>1270080000000</OutPoint></TrackItem>
+  </AudioClipTrackItem>
+  <VideoClipTrackItem ObjectID="nested-inner-clip">
+    <ClipTrackItem><SubClip ObjectRef="sub-inner"/></ClipTrackItem>
+    <TrackItem><Start>0</Start><End>254016000000</End></TrackItem>
+  </VideoClipTrackItem>
+  <SubClip ObjectID="sub-a"><Name>A</Name><MasterClip ObjectURef="shared-master-uid"/></SubClip>
+  <SubClip ObjectID="sub-b"><Name>B</Name><MasterClip ObjectURef="shared-master-uid"/></SubClip>
+  <SubClip ObjectID="audio-sub"><Name>Audio Clip</Name><MasterClip ObjectURef="shared-master-uid"/></SubClip>
+  <SubClip ObjectID="sub-inner"><Name>Nested Internal</Name><MasterClip ObjectURef="shared-master-uid"/></SubClip>
+  <MasterClip ObjectID="shared-master" ObjectUID="shared-master-uid"><Name>Shared Master</Name>
+    <AudioMediaSource ObjectRef="audio-source"/>
+  </MasterClip>
+  <AudioMediaSource ObjectID="audio-source"><MediaFrameRate>5292000</MediaFrameRate><FilePath>Audio.wav</FilePath></AudioMediaSource>
+  <ComponentChain ObjectID="video-chain">
+    <Component ObjectRef="ultra-a"/><Component ObjectRef="ultra-b"/>
+    <Component ObjectRef="essential"/><Component ObjectRef="motion"/><Component ObjectRef="bare"/>
+  </ComponentChain>
+  <ComponentChain ObjectID="transition-chain"><Component ObjectRef="cross-dissolve"/></ComponentChain>
+  <ComponentChain ObjectID="audio-chain"><Component ObjectRef="audio-filter"/></ComponentChain>
+  <VideoComponent ObjectID="ultra-a"><MatchName>AE.ADBE Ultra Key</MatchName><DisplayName>Ultra Key</DisplayName>
+    <Parameter ObjectRef="tolerance"/><Parameter ObjectRef="shadow"/><Parameter ObjectRef="transparency"/>
+  </VideoComponent>
+  <VideoComponent ObjectID="ultra-b"><MatchName>AE.ADBE Ultra Key</MatchName><DisplayName>Ultra Key</DisplayName></VideoComponent>
+  <VideoComponent ObjectID="motion"><MatchName>AE.ADBE Motion</MatchName><DisplayName>Motion</DisplayName></VideoComponent>
+  <VideoComponent ObjectID="cross-dissolve"><MatchName>AE.AE_Impact_Dissolve</MatchName><DisplayName>Cross Dissolve</DisplayName></VideoComponent>
+  <AudioFilterComponent ObjectID="essential"><Parameter ObjectRef="dialog-gain"/></AudioFilterComponent>
+  <CompoundComponent ObjectID="bare"><UnknownSchema>SchemaValue</UnknownSchema></CompoundComponent>
+  <AudioFilterComponent ObjectID="audio-filter"><MatchName>Audio Gain</MatchName></AudioFilterComponent>
+  <VideoComponentParam ObjectID="tolerance"><Name>Toleranz</Name><CurrentValue>92</CurrentValue><DefaultValue>50</DefaultValue></VideoComponentParam>
+  <VideoComponentParam ObjectID="shadow"><Name>Schatten</Name><CurrentValue>55</CurrentValue><DefaultValue>0</DefaultValue></VideoComponentParam>
+  <VideoComponentParam ObjectID="transparency"><Name>Transparenz</Name><CurrentValue>13</CurrentValue><DefaultValue>0</DefaultValue></VideoComponentParam>
+  <AudioComponentParam ObjectID="dialog-gain"><Name>Dialogverstärkung</Name><CurrentValue>12</CurrentValue></AudioComponentParam>
+</Project></PremiereData>"""
+        nested_path = src / "Nested.prproj"
+        with gzip.open(nested_path, "wb") as f:
+            f.write(nested_xml.encode("utf-8"))
+        nested_content, nested_status, _ = sd.process_prproj(nested_path)
+        assert nested_status == "OK (Premiere-Projekt, Zusammenfassung + XML)"
+        nested_timeline = nested_content.split("## Timeline (aufgeloest)", 1)[1].split(
+            "## Effekte und Komponenten", 1
+        )[0]
+        main_timeline = nested_timeline.split("- **Nested Main**", 1)[1].split(
+            "- **Nested Content**", 1
+        )[0]
+        assert main_timeline.count("VideoClipTrackItem: A") == 1
+        assert main_timeline.count("VideoClipTrackItem: B") == 1
+        assert "Shared Master" not in main_timeline
+        assert "VideoClipTrackItem: Nested Content (Sequenz)" in main_timeline
+        assert "Nested Internal" not in main_timeline
+        assert "End: 5.00 s" in main_timeline
+        clip_a_line = next(line for line in main_timeline.splitlines()
+                           if "VideoClipTrackItem: A" in line)
+        assert "| End: 5.00 s" in clip_a_line and "| End: 10.00 s" not in clip_a_line
+        assert "Start: 0.00 s (Standard)" in main_timeline
+        assert "1920 x 1080" in nested_content and "25 fps" in nested_content
+        assert "Dauer: 11.00 s" in nested_content
+        assert "Toleranz: 92" in main_timeline and "Schatten: 55" in main_timeline
+        assert "Transparenz: 13" in main_timeline
+        assert "Dialogverstärkung: 12" in main_timeline
+        assert "(Standard nicht bekannt)" not in nested_timeline
+        assert "Audio-Samplerate: 48000 Hz" in nested_content
+        assert "48000 fps" not in nested_content
+        assert "5292000 Hz" not in nested_content
+        assert "zwischen A und B" in main_timeline
+        assert "Essential Sound: Gefunden (Parameter-basiert erkannt: Dialogverstärkung)" in nested_content
+        assert "Essential Sound (Parameter-basiert erkannt)" in main_timeline
+        assert "| Ultra Key | Gefunden | 2 | 2 |" in nested_content
+        assert "| Cross Dissolve | Gefunden | 1 | 1 |" in nested_content
+        assert "| Motion/Bewegung | Gefunden | 1 | 2 |" in nested_content
+        assert "Start Marker" in nested_content and "Start: 1.00 s" in nested_content
+        assert "### Marker-Schema" in nested_content
+        assert "### Unbenannte Komponenten" in nested_content and "UnknownSchema=SchemaValue" in nested_content
+        assert "Huellen-Elemente (keine Items, gehoeren zu den Items)" in nested_content
+        assert ("Huellen-Elemente (keine Items, gehoeren zu den Items): "
+                "ClipTrackItem 5, TrackItem 6, TransitionTrackItem 1") in nested_content
+        completeness = nested_content.split("## Vollstaendigkeits-Check", 1)[1]
+        assert "- ClipTrackItem: im XML:" not in completeness
+        assert "- TrackItem: im XML:" not in completeness
+        assert ("VideoClipTrackItem: im XML: 4 | in Timeline gelistet: 4 | nicht zugeordnet: 0"
+                in completeness)
+        assert ("AudioClipTrackItem: im XML: 1 | in Timeline gelistet: 1 | nicht zugeordnet: 0"
+                in completeness)
+        assert "unaufgeloest" not in main_timeline
+        assert "Aufgeloeste Items mit Namen: 6 von 6" in nested_content
+        assert "Items mit End-Zeit: 6 von 6" in nested_content
+        assert sd._prproj_audio_rate("5760000") == "Audio-Samplerate: 44100 Hz"
+        assert sd._prproj_audio_rate("48000") == "Audio-Samplerate: Rohwert (Ticks) 48000"
+        assert sd._prproj_audio_rate("1e-300") == "Audio-Samplerate: Rohwert (Ticks) 1e-300"
+
         original_xml_limit = sd.MAX_PRPROJ_XML_BYTES
         try:
             sd.MAX_PRPROJ_XML_BYTES = 512

@@ -17,6 +17,8 @@ def main():
         (src / "real.php").write_text("<?php echo 'hi'; ?>", encoding="utf-8")
         (src / "page.html").write_text("<!doctype html><html><head><title>My Page</title></head><body><p>Login</p></body></html>", encoding="utf-8")
         (src / "__init__.py").write_text("", encoding="utf-8")
+        (src / "ProcessingDemo.pde").write_text("void setup() {\n  size(640, 480);\n}", encoding="utf-8")
+        (src / "sketch.properties").write_text("main=Sketch\nmode=active", encoding="utf-8")
         premiere_xml = """<PremiereData Version="3">
   <ProjectViewState><ColumnList><NameColumn>UI noise</NameColumn></ColumnList></ProjectViewState>
   <Project>
@@ -405,6 +407,10 @@ def main():
         assert "INHALT FEHLT" in (out / "empty.md").read_text(encoding="utf-8")
         for ok_md in ("real.md", "page.md", "init.md", "index.md", "Code.md"):
             assert "INHALT FEHLT" not in (out / ok_md).read_text(encoding="utf-8"), ok_md
+        pde_md = (out / "ProcessingDemo.md").read_text(encoding="utf-8")
+        assert "```java\nvoid setup() {\n  size(640, 480);\n}\n```" in pde_md
+        properties_md = (out / "sketch.md").read_text(encoding="utf-8")
+        assert "```properties\nmain=Sketch\nmode=active\n```" in properties_md
         assert len(res["missing"]) == 2, res["missing"]
         assert "Fehlende / wahrscheinlich gesperrte Inhalte" in (out / "00_UEBERSICHT.md").read_text(encoding="utf-8")
         assert all(p.stat().st_size <= sd.MAX_MD_BYTES for p in out.rglob("*.md"))
